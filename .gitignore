@@ -3,3 +3,5 @@
 /data/
 /smoke-data/
 *.user
+/build-ninja/
+.workbuddy

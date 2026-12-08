@@ -110,7 +110,8 @@ LRESULT CALLBACK DragGhostProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
 }
 struct Palette {
   COLORREF header = RGB(231, 231, 231), sidebar = RGB(233, 233, 233), body = RGB(255, 255, 255),
-           text = RGB(87, 87, 87), selected = RGB(207, 207, 207), hover = RGB(241, 241, 241);
+           text = RGB(87, 87, 87), selected = RGB(207, 207, 207), hover = RGB(241, 241, 241),
+           searchBar = RGB(211, 211, 211);
 };
 // 拖动落点：category 非 0 表示移动到该分类；item 非 0 表示文件夹或排序目标。
 // mode：0 分类/默认，1 放入文件夹，2 插入到目标之前，3 插入到目标之后。
@@ -158,11 +159,14 @@ struct App {
   std::set<int> requested, selection;
   int category = 1, folder = 0, dpi = 96, width = 900, height = 670, scroll = 0, hoverId = 0,
       downId = 0, downCat = 0, catScroll = 0;
+  // 首次 WM_SIZE 得到的客户区尺寸：用于验证创建阶段就没有系统缩放边框。
+  int firstClientWidth = 0, firstClientHeight = 0;
+  int headerTextLeft = 0, searchTextHeight = 0;
   POINT downPoint{};
   bool inputTest = false, dragging = false, hotkeyOk = false, trayAdded = false, quitting = false,
        modal = false, smoke = false;
   int smokeStage = 0;
-  bool resizingSidebar = false, composing = false;
+  bool resizingSidebar = false, composing = false, trackingLeave = false;
   HWND ghost = nullptr;
   GhostState ghostState;
   HFONT ghostFont = nullptr;
@@ -171,14 +175,29 @@ struct App {
   DropTarget dropTarget;
   Palette palette;
   COLORREF accentColor = RGB(66, 133, 205), accentFill = RGB(228, 238, 250);
-  std::wstring status, query;
+  std::wstring status, query, hoverStatus;
   UINT taskbarMessage = 0;
   ULONG_PTR gdip = 0;
   std::unique_ptr<Gdiplus::Image> background;
   int px(int n) const { return scaled(n, dpi); }
   int captionHeight() const { return std::max(px(28), lineHeights[HeaderText] + px(4)); }
   int searchHeight() const { return std::max(px(32), lineHeights[SearchText] + px(4)); }
-  int headerHeight() const { return captionHeight() + searchHeight() + px(6); }
+  // 搜索条与标题行之间留出间距，使输入区与软件名在视觉上分开。
+  int searchTop() const { return captionHeight() + px(8); }
+  int searchBottom() const { return searchTop() + searchHeight(); }
+  int headerHeight() const { return searchBottom() + px(8); }
+  // 搜索条横向撑满整个窗口宽度（左右不留内边距），纵向位于标题行下方；
+  // 左侧分类栏仍从该行下方开始。
+  RECT searchField() const { return {0, searchTop(), width, searchBottom()}; }
+  COLORREF searchBackground() const {
+    return GetFocus() == search && GetActiveWindow() == hwnd ? palette.searchBar
+                                                           : RGB(231, 231, 231);
+  }
+  void repaintSearch() {
+    RECT field = searchField();
+    InvalidateRect(hwnd, &field, FALSE);
+    InvalidateRect(search, nullptr, TRUE);
+  }
   int sidebar() const {
     return std::clamp(px(model.settings.sidebarWidth), px(100), std::max(px(100), width - px(300)));
   }
@@ -534,6 +553,29 @@ struct App {
         DeleteObject(old);
     }
     ReleaseDC(hwnd, dc);
+    applySearchMetrics();
+  }
+  // 在原有半字符缩进上增加一个空格的宽度。编辑框边距同时作用于输入文字
+  // 和 cue banner，不往实际查询或占位文本中插入空格；字体变化后重新计算。
+  void applySearchMetrics() {
+    if (!search)
+      return;
+    HDC dc = GetDC(search);
+    TEXTMETRICW tm{};
+    SIZE space{};
+    auto previous = SelectObject(dc, regionFonts[SearchText]);
+    int indent = px(4);
+    if (GetTextMetricsW(dc, &tm) && tm.tmAveCharWidth > 0)
+      indent = std::max(px(1), (int)tm.tmAveCharWidth / 2);
+    if (GetTextExtentPoint32W(dc, L" ", 1, &space))
+      indent += std::max(1L, space.cx);
+    else
+      indent += px(4);
+    SelectObject(dc, previous);
+    ReleaseDC(search, dc);
+    headerTextLeft = indent;
+    searchTextHeight = std::max(1L, tm.tmHeight);
+    SendMessageW(search, EM_SETMARGINS, EC_LEFTMARGIN, MAKELPARAM(indent, 0));
   }
   void save() {
     if (!saver)
@@ -547,7 +589,7 @@ struct App {
   }
   void refresh(bool reset = true) {
     KillTimer(hwnd, 2);
-    hoverId = 0;
+    setHover(0);
     updateTooltip(0);
     if (reset) {
       scroll = 0;
@@ -578,16 +620,68 @@ struct App {
     layout();
     InvalidateRect(hwnd, nullptr, FALSE);
   }
+  // 选中第 pos 个项目，并在必要时滚动，让该项完整落在可见区域内。
+  void selectAndReveal(int pos) {
+    if (visible.empty())
+      return;
+    pos = std::clamp(pos, 0, (int)visible.size() - 1);
+    selection = {visible[pos]};
+    auto r = itemRect(pos);
+    if (r.bottom > bottom())
+      scroll += r.bottom - bottom();
+    if (r.top < top())
+      scroll = std::max(0, scroll + (int)r.top - top());
+    layout();
+    InvalidateRect(hwnd, nullptr, FALSE);
+  }
+  // Tab / Shift+Tab 在搜索结果之间循环移动选中项。结果不足两个时不动，
+  // 由调用方吞掉按键，避免编辑框插入制表符或系统发出提示音。
+  void tabNavigate(bool backward) {
+    if (composing)
+      return;
+    // 输入平滑期间结果可能仍是上一轮文本，先让结果与搜索框同步。
+    if (textOf(search) != query)
+      refresh();
+    int count = (int)visible.size();
+    if (query.empty() || count < 2)
+      return;
+    int step = backward ? -1 : 1;
+    int pos = -1;
+    if (!selection.empty()) {
+      auto found = std::find(visible.begin(), visible.end(), *selection.begin());
+      if (found != visible.end())
+        pos = (int)(found - visible.begin());
+    }
+    if (pos < 0)
+      pos = step > 0 ? 0 : count - 1;
+    else
+      pos = (pos + step + count) % count;
+    selectAndReveal(pos);
+  }
+  // 底部状态栏优先显示鼠标悬停项目的名称；离开该项目后回落为常规状态文本。
+  void setHover(int id) {
+    hoverId = id;
+    hoverStatus.clear();
+    const Item *item = id ? model.find(id) : nullptr;
+    if (item)
+      hoverStatus = item->name;
+  }
   void layout() {
-    hoverId = 0;
+    setHover(0);
     if (tooltip)
       SendMessageW(tooltip, TTM_POP, 0, 0);
     RECT r{};
     GetClientRect(hwnd, &r);
     width = r.right;
     height = r.bottom;
-    MoveWindow(search, sidebar() + px(14), captionHeight(),
-               std::max(px(80), width - sidebar() - px(32)), searchHeight(), TRUE);
+    // 搜索框独占一行并贯穿窗口宽度：左侧分类栏从搜索行下方开始，
+    // 搜索行左侧不再留出与分类栏同宽的空白区域。
+    RECT field = searchField();
+    // 单行 EDIT 的文字从顶部绘制：将控件本身按字体高度置于搜索色块中央，
+    // 使输入文字和原生 Placeholder 都有相等的上下留白。
+    int editHeight = std::min((int)(field.bottom - field.top), searchTextHeight);
+    int editTop = field.top + (field.bottom - field.top - editHeight) / 2;
+    MoveWindow(search, field.left, editTop, field.right - field.left, editHeight, TRUE);
     categoryHeights.clear();
     categoryLabels.clear();
     categoryContentHeight = 0;
@@ -1136,7 +1230,7 @@ struct App {
       AppendMenuW(menu, MF_STRING | (model.settings.topmost ? MF_CHECKED : 0), 52, L"窗口置顶\tCtrl+T");
       AppendMenuW(menu, MF_STRING | (locked ? MF_CHECKED : 0), 53, L"锁定拖动排序");
       separator(menu);
-      entry(menu, 4, L"设置…");
+      entry(menu, 4, L"设置…\tCtrl+,");
       HMENU help = CreatePopupMenu();
       entry(help, 6, L"重新注册唤醒快捷键");
       entry(help, 7, L"关于 Light Launcher");
@@ -1208,7 +1302,7 @@ struct App {
       entry(menu, 18, L"当前文件夹按名称排序", !locked && query.empty());
       entry(menu, 19, L"刷新全部图标");
       separator(menu);
-      entry(menu, 4, L"设置…");
+      entry(menu, 4, L"设置…\tCtrl+,");
     }
     return menu;
   }
@@ -1429,6 +1523,10 @@ struct App {
     SetTextColor(dc, palette.text);
     fill(dc, {0, 0, width, height}, palette.body);
     fill(dc, {0, 0, width, headerHeight()}, palette.header);
+    // 搜索条不使用描边，改为 d3d3d3 的整行色块；色块由子窗口背景色共用，
+    // 因此单行输入始终看起来是一整条浅灰长条。
+    RECT field = searchField();
+    fill(dc, field, searchBackground());
     fill(dc, {0, headerHeight(), sidebar(), height}, palette.sidebar);
     if (background) {
       Gdiplus::Graphics g(dc);
@@ -1467,17 +1565,18 @@ struct App {
     SetTextColor(dc, textColor(HeaderText));
     fill(dc, {sidebar() - px(1), headerHeight(), sidebar(), bottom()}, palette.selected);
     SelectObject(dc, regionFonts[HeaderText]);
-    drawText(dc, L"Light Launcher", {px(14), 0, width - px(120), captionHeight()});
+    drawText(dc, L"Light Launcher", {headerTextLeft, 0, width - px(120), captionHeight()});
     HPEN pen = CreatePen(PS_SOLID, px(1), palette.text);
     auto oldPen = SelectObject(dc, pen);
+    int captionCenter = captionHeight() / 2;
     for (int j = 0; j < 3; j++) {
-      MoveToEx(dc, width - px(93), px(9 + j * 5), nullptr);
-      LineTo(dc, width - px(73), px(9 + j * 5));
+      MoveToEx(dc, width - px(93), captionCenter + px((j - 1) * 5), nullptr);
+      LineTo(dc, width - px(73), captionCenter + px((j - 1) * 5));
     }
-    MoveToEx(dc, width - px(39), px(8), nullptr);
-    LineTo(dc, width - px(27), px(20));
-    MoveToEx(dc, width - px(27), px(8), nullptr);
-    LineTo(dc, width - px(39), px(20));
+    MoveToEx(dc, width - px(39), captionCenter - px(6), nullptr);
+    LineTo(dc, width - px(27), captionCenter + px(6));
+    MoveToEx(dc, width - px(27), captionCenter - px(6), nullptr);
+    LineTo(dc, width - px(39), captionCenter + px(6));
     SelectObject(dc, oldPen);
     DeleteObject(pen);
     SelectObject(dc, regionFonts[CategoryText]);
@@ -1616,7 +1715,9 @@ struct App {
     fill(dc, {0, bottom(), width, height}, palette.header);
     SelectObject(dc, regionFonts[StatusText]);
     SetTextColor(dc, textColor(StatusText));
-    drawText(dc, status, {px(12), bottom(), width - px(12), height});
+    // 悬停项目时状态栏临时显示该项目名称，移开鼠标后恢复常规提示。
+    drawText(dc, hoverStatus.empty() ? status : hoverStatus,
+             {px(12), bottom(), width - px(12), height});
     BitBlt(dst, 0, 0, width, height, dc, 0, 0, SRCCOPY);
     SelectObject(dc, old);
     DeleteObject(bmp);
@@ -1625,11 +1726,15 @@ struct App {
       EndPaint(hwnd, &ps);
   }
   bool localShortcut(WPARAM key, bool control, bool repeat = false) {
-    if (modal || !control || (key != 'L' && key != 'T'))
+    if (modal || !control || (key != 'L' && key != 'T' && key != VK_OEM_COMMA))
       return false;
     if (key == 'L') {
       SetFocus(search);
       SendMessageW(search, EM_SETSEL, 0, -1);
+    } else if (key == VK_OEM_COMMA) {
+      // Ctrl+, 打开统一设置窗口；按住不放不重复打开。
+      if (!repeat)
+        settings(0);
     } else if (!repeat) {
       bool wanted = !model.settings.topmost;
       if (SetWindowPos(hwnd, wanted ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0,
@@ -1667,6 +1772,10 @@ struct App {
         run(visible.front());
       return;
     }
+    if (k == VK_TAB) {
+      tabNavigate((GetKeyState(VK_SHIFT) & 0x8000) != 0);
+      return;
+    }
     if (k == VK_DOWN || k == VK_UP || k == VK_LEFT || k == VK_RIGHT) {
       int pos = -1;
       if (!selection.empty()) {
@@ -1689,16 +1798,7 @@ struct App {
         pos = next;
       } else
         pos = std::clamp(pos < 0 ? 0 : pos + step, 0, std::max(0, (int)visible.size() - 1));
-      if (!visible.empty()) {
-        selection = {visible[pos]};
-        auto r = itemRect(pos);
-        if (r.bottom > bottom())
-          scroll += r.bottom - bottom();
-        if (r.top < top())
-          scroll = std::max(0, scroll + (int)r.top - top());
-        layout();
-        InvalidateRect(hwnd, nullptr, FALSE);
-      }
+      selectAndReveal(pos);
       return;
     }
     if (k == 'A' && (GetKeyState(VK_CONTROL) & 0x8000) && GetFocus() != search) {
@@ -1789,8 +1889,78 @@ struct App {
       MapWindowPoints(nullptr, hwnd, (POINT *)&searchBounds, 2);
       if (SendMessageW(hwnd, WM_NCHITTEST, 0, MAKELPARAM(caption.x, caption.y)) != HTCAPTION ||
           SendMessageW(hwnd, WM_NCHITTEST, 0, MAKELPARAM(button.x, button.y)) != HTCLIENT ||
-          searchBounds.top < captionHeight() || searchBounds.bottom > headerHeight()) {
+          searchBounds.top < captionHeight() + px(6) || searchBounds.bottom > headerHeight()) {
         fail("full-width caption drag band and separate search/buttons");
+        return;
+      }
+      // 搜索条横向撑满整个窗口宽度：左右两侧不留内边距。
+      if (searchBounds.left > 0 || searchBounds.right < width) {
+        fail("search box spans the whole window width");
+        return;
+      }
+      // 输入文字与占位文本共用边距：原有半字符缩进再增加一个空格宽度。
+      DWORD margins = (DWORD)SendMessageW(search, EM_GETMARGINS, 0, 0);
+      int indent = LOWORD(margins);
+      if (indent != headerTextLeft ||
+          abs((searchBounds.top - searchTop()) - (searchBottom() - searchBounds.bottom)) > 1 ||
+          searchBounds.bottom - searchBounds.top != searchTextHeight) {
+        fail("search text vertically centered and aligned with title");
+        return;
+      }
+      HDC searchDc = GetDC(search);
+      auto oldSearchFont = SelectObject(searchDc, regionFonts[SearchText]);
+      TEXTMETRICW searchMetrics{};
+      SIZE searchSpace{};
+      GetTextMetricsW(searchDc, &searchMetrics);
+      GetTextExtentPoint32W(searchDc, L" ", 1, &searchSpace);
+      SelectObject(searchDc, oldSearchFont);
+      ReleaseDC(search, searchDc);
+      if (indent != std::max(px(1), (int)searchMetrics.tmAveCharWidth / 2) +
+                        std::max(1L, searchSpace.cx)) {
+        fail("search text indent includes one extra space");
+        return;
+      }
+      // 失焦白框：DWM 顶层窗口边框已关闭。系统不提供该属性时跳过检查，
+      // 避免在旧版 Windows 上误报。
+      COLORREF borderColor = 0;
+      if (SUCCEEDED(DwmGetWindowAttribute(hwnd, 34 /* DWMWA_BORDER_COLOR */, &borderColor,
+                                          sizeof(borderColor))) &&
+          borderColor != 0xFFFFFFFE) {
+        fail("dwm frame border disabled");
+        return;
+      }
+      // 圆角已关闭：DWM 圆角会在四角露出桌面，观感上像内容没顶到边。
+      int cornerPref = -1;
+      if (SUCCEEDED(DwmGetWindowAttribute(hwnd, 33 /* DWMWA_WINDOW_CORNER_PREFERENCE */,
+                                          &cornerPref, sizeof(cornerPref))) &&
+          cornerPref != 1 /* DWMWCP_DONOTROUND */) {
+        fail("square window corners");
+        return;
+      }
+      // 客户区必须与窗口矩形完全重合：只要小一圈，首帧就会被系统按缩放
+      // 边框算出内缩，四边出现一圈背景色 padding。
+      RECT wr{}, cr{};
+      GetWindowRect(hwnd, &wr);
+      GetClientRect(hwnd, &cr);
+      if (wr.right - wr.left != cr.right || wr.bottom - wr.top != cr.bottom) {
+        fail("client area covers whole window");
+        return;
+      }
+      // 首个 WM_SIZE 就必须是满幅：否则第一帧会画出一圈系统边框 padding。
+      if (firstClientWidth != wr.right - wr.left || firstClientHeight != wr.bottom - wr.top) {
+        fail("no system frame on the very first layout");
+        return;
+      }
+      // 搜索条为 d3d3d3 色块：编辑框底色画刷必须是同一颜色，否则输入区会
+      // 与父窗口绘制的色块出现双色分界。
+      HDC probe = GetDC(hwnd);
+      auto brush = (HBRUSH)SendMessageW(hwnd, WM_CTLCOLOREDIT, (WPARAM)probe, (LPARAM)search);
+      LOGBRUSH logBrush{};
+      bool barColor = brush && GetObjectW(brush, sizeof(logBrush), &logBrush) &&
+                      logBrush.lbColor == searchBackground();
+      ReleaseDC(hwnd, probe);
+      if (!barColor) {
+        fail("search bar background colour");
         return;
       }
       model.settings.lockPosition = true;
@@ -1946,6 +2116,32 @@ struct App {
         fail("tooltip text and item bounds");
         return;
       }
+      // Tab / Shift+Tab 在多个搜索结果之间循环移动选中项，并保持结果可见。
+      tabNavigate(false);
+      bool tabFirst = selection.size() == 1 && selection.contains(visible[0]);
+      tabNavigate(false);
+      bool tabSecond = selection.size() == 1 && selection.contains(visible[1]);
+      tabNavigate(false);
+      bool tabWrapped = selection.size() == 1 && selection.contains(visible[0]);
+      selection.clear();
+      tabNavigate(true);
+      bool shiftTabLast = selection.size() == 1 && selection.contains(visible[1]);
+      if (!tabFirst || !tabSecond || !tabWrapped || !shiftTabLast) {
+        fail("tab cycles search results");
+        return;
+      }
+      // 悬停项目时底部状态栏显示应用名，移开后清空。
+      setHover(secondId);
+      capture(L"smoke-tab-hover.png");
+      if (hoverStatus != model.find(secondId)->name) {
+        fail("hover shows item name in status bar");
+        return;
+      }
+      setHover(0);
+      if (!hoverStatus.empty()) {
+        fail("hover name cleared on leave");
+        return;
+      }
       selection = {visible.front()};
       key(VK_DOWN);
       if (!selection.contains(secondId)) {
@@ -2046,6 +2242,12 @@ struct App {
       localShortcut('T', true);
       if (model.settings.topmost || (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST)) {
         fail("Ctrl+T topmost disable");
+        return;
+      }
+      // Ctrl+, 必须是已绑定的窗口内快捷键；用 repeat 触发一次，只验证按键映射，
+      // 不实际打开模态设置窗口。
+      if (!localShortcut(VK_OEM_COMMA, true, true) || localShortcut(VK_OEM_COMMA, false)) {
+        fail("Ctrl+, settings shortcut mapping");
         return;
       }
       // —— 窗口右边缘缩放与图标拖动反馈 ——
@@ -2266,9 +2468,13 @@ struct App {
         return;
       }
       std::ofstream(base / L"smoke-result.txt")
-          << "PASS: window; pinyin search; background save; hotkey "
+          << "PASS: window; full-width search box below caption; half-letter plus space text indent; d3d3d3 "
+             "search bar; dwm frame "
+             "border off; client area covers the whole window from the first layout; pinyin search; "
+             "background save; hotkey "
              "registration; updated hint; empty sidebar menu; drag/drop; async icons; broker "
-             "message dispatch; local shortcut actions; topmost style/repeat; category wrap/hit "
+             "message dispatch; local shortcut actions (Ctrl+L / Ctrl+T / Ctrl+,); topmost "
+             "style/repeat; tab result navigation; hover name in status bar; category wrap/hit "
              "testing; region fonts; large editor; tooltips; grouped search; right edge resize; drag "
              "ghost/fade/drop highlight; settings pages/validation/dependencies; context menus; "
              "hide/restore; screenshots. "
@@ -2322,6 +2528,7 @@ LRESULT CALLBACK MainProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
                                  (HMENU)101, GetModuleHandleW(nullptr), nullptr);
     SendMessageW(a->search, EM_SETCUEBANNER, TRUE, (LPARAM)L"直接输入搜索…");
     SendMessageW(a->search, WM_SETFONT, (WPARAM)a->regionFonts[SearchText], TRUE);
+    a->applySearchMetrics();
     SetWindowSubclass(a->search, SearchProc, 1, (DWORD_PTR)a);
     a->tooltip = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, nullptr,
         WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX, CW_USEDEFAULT, CW_USEDEFAULT,
@@ -2344,8 +2551,14 @@ LRESULT CALLBACK MainProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
     DragAcceptFiles(w, TRUE);
     BOOL dark = FALSE;
     DwmSetWindowAttribute(w, 20, &dark, sizeof(dark));
-    int corner = 2;
+    // 不做圆角：圆角会在四角露出桌面，视觉上像窗口内容没有顶到边缘。
+    int corner = 1;  // DWMWCP_DONOTROUND
     DwmSetWindowAttribute(w, 33, &corner, sizeof(corner));
+    // 失焦时出现的白色细线来自 DWM 为顶层窗口绘制的边框（客户区已由
+    // WM_NCCALCSIZE 占满，这条线不属于客户区内容）。显式关闭边框着色后
+    // 窗口在激活 / 失焦之间切换不再出现该层白框。
+    COLORREF borderNone = 0xFFFFFFFE;  // DWMWA_COLOR_NONE
+    DwmSetWindowAttribute(w, 34 /* DWMWA_BORDER_COLOR */, &borderNone, sizeof(borderNone));
     a->applyTheme();
     a->refresh();
     SetTimer(w, 1, 10000, nullptr);
@@ -2355,10 +2568,29 @@ LRESULT CALLBACK MainProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
       SetTimer(w, 98, 7000, nullptr);
     return 0;
   }
-  case WM_NCCALCSIZE:
-    if (wp)
+  case WM_NCACTIVATE:
+    // 保留系统激活状态处理，但禁止 DefWindowProc 重绘原生缩放边框。
+    // 否则 WS_THICKFRAME 窗口失焦时仍可能被画上一圈浅色非客户区。
+    return DefWindowProcW(w, m, wp, -1);
+  case WM_NCPAINT:
+    // 本窗口自行绘制到整个窗口边缘，不需要系统非客户区边框。
+    return 0;
+  case WM_NCCALCSIZE: {
+    // 创建阶段（wParam == FALSE）也必须返回 0：否则系统先按默认缩放边框
+    // 算出小一圈的客户区，首帧会画成一圈系统边框，直到下一次
+    // WM_NCCALCSIZE 才补成满幅。两种调用都占满，窗口自始至终没有外框。
+    if (!wp)
       return 0;
-    break;
+    // wParam == TRUE：客户区直接等于窗口矩形；最大化时窗口矩形被系统按
+    // 缩放边框外扩，改用显示器工作区，避免内容被裁到屏幕外。
+    auto *params = (NCCALCSIZE_PARAMS *)lp;
+    if (IsZoomed(w)) {
+      MONITORINFO mi{sizeof(mi)};
+      if (GetMonitorInfoW(MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST), &mi))
+        params->rgrc[0] = mi.rcWork;
+    }
+    return 0;
+  }
   case WM_NCHITTEST: {
     POINT p{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
     ScreenToClient(w, &p);
@@ -2431,6 +2663,10 @@ LRESULT CALLBACK MainProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
     a->layout();
     return 0;
   case WM_SIZE:
+    if (!a->firstClientWidth) {
+      a->firstClientWidth = LOWORD(lp);
+      a->firstClientHeight = HIWORD(lp);
+    }
     a->layout();
     InvalidateRect(w, nullptr, FALSE);
     return 0;
@@ -2449,14 +2685,17 @@ LRESULT CALLBACK MainProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
   case WM_CTLCOLOREDIT: {
     HDC dc = (HDC)wp;
     SetTextColor(dc, a->textColor(SearchText));
-    SetBkColor(dc, a->palette.header);
-    static HBRUSH b = nullptr;
-    if (b)
-      DeleteObject(b);
-    b = CreateSolidBrush(a->palette.header);
-    return (LRESULT)b;
+    COLORREF background = a->searchBackground();
+    SetBkColor(dc, background);
+    static HBRUSH focused = CreateSolidBrush(RGB(211, 211, 211));
+    static HBRUSH unfocused = CreateSolidBrush(RGB(231, 231, 231));
+    return (LRESULT)(background == RGB(231, 231, 231) ? unfocused : focused);
   }
   case WM_COMMAND:
+    if (LOWORD(wp) == 100 && (HIWORD(wp) == EN_SETFOCUS || HIWORD(wp) == EN_KILLFOCUS)) {
+      a->repaintSearch();
+      return 0;
+    }
     if (LOWORD(wp) == 100 && HIWORD(wp) == EN_CHANGE) {
       a->scheduleSearch();
       return 0;
@@ -2570,6 +2809,7 @@ LRESULT CALLBACK MainProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
     }
     break;
   case WM_ACTIVATE:
+    a->repaintSearch();
     if (LOWORD(wp) == WA_INACTIVE && a->model.settings.hideBlur && !a->modal)
       a->hide();
     return 0;
@@ -2619,6 +2859,12 @@ LRESULT CALLBACK MainProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
   }
   case WM_MOUSEMOVE: {
     POINT p{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+    // 跟踪鼠标离开窗口，避免光标移出后状态栏仍停留在上一次悬停的应用名。
+    if (!a->trackingLeave) {
+      TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE, w, 0};
+      TrackMouseEvent(&track);
+      a->trackingLeave = true;
+    }
     if (a->resizingSidebar && GetCapture() == w) {
       a->model.settings.sidebarWidth = std::clamp(MulDiv(p.x, 96, a->dpi), 100,
           std::min(420, std::max(100, MulDiv(a->width, 96, a->dpi) - 300)));
@@ -2635,7 +2881,7 @@ LRESULT CALLBACK MainProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
     }
     int h = a->itemAt(p);
     if (h != a->hoverId) {
-      a->hoverId = h;
+      a->setHover(h);
       a->updateTooltip(h);
       MSG relay{w, WM_MOUSEMOVE, wp, lp};
       SendMessageW(a->tooltip, TTM_RELAYEVENT, 0, (LPARAM)&relay);
@@ -2646,7 +2892,7 @@ LRESULT CALLBACK MainProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
         (abs(p.x - a->downPoint.x) > a->px(5) || abs(p.y - a->downPoint.y) > a->px(5))) {
       a->dragging = true;
       a->dragPoint = p;
-      a->hoverId = 0;
+      a->setHover(0);
       a->updateTooltip(0);
       a->startDrag();
       a->dropTarget = a->dropTargetAt(p);
@@ -2655,6 +2901,12 @@ LRESULT CALLBACK MainProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
     }
     return 0;
   }
+  case WM_MOUSELEAVE:
+    a->trackingLeave = false;
+    a->setHover(0);
+    a->updateTooltip(0);
+    InvalidateRect(w, nullptr, FALSE);
+    return 0;
   case WM_LBUTTONUP: {
     POINT p{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
     if (a->resizingSidebar) {
@@ -2935,6 +3187,13 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int) {
     ShowWindow(w, SW_SHOW);
   MSG msg{};
   while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+    // Tab / Shift+Tab 在搜索结果之间移动。必须早于 TranslateMessage 拦截：
+    // 否则编辑框会收到 WM_CHAR(9) 而插入制表符或发出提示音。
+    if (msg.message == WM_KEYDOWN && msg.wParam == VK_TAB && !a.modal &&
+        (msg.hwnd == w || IsChild(w, msg.hwnd))) {
+      a.tabNavigate((GetKeyState(VK_SHIFT) & 0x8000) != 0);
+      continue;
+    }
     if (msg.message == WM_KEYDOWN && msg.hwnd == w && !a.modal &&
         !(GetKeyState(VK_CONTROL) & 0x8000) && !(GetKeyState(VK_MENU) & 0x8000) &&
         ((msg.wParam >= '0' && msg.wParam <= 'Z') || msg.wParam == VK_SPACE ||

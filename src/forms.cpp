@@ -289,7 +289,8 @@ LRESULT CALLBACK FormProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
       SetTextColor(dc, RGB(255, 255, 255));
       DrawTextW(dc, L"保存", -1, &rect, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
     }
-    if (draw->itemState & ODS_FOCUS) {
+    // 分类导航用选中底色和左侧色条标识当前页，不额外绘制焦点框。
+    if (draw->CtlID != 50 && (draw->itemState & ODS_FOCUS)) {
       InflateRect(&rect, -px(3), -px(3));
       DrawFocusRect(dc, &rect);
     }
