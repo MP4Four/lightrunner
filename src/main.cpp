@@ -21,6 +21,8 @@
 using namespace ll;
 namespace fs = std::filesystem;
 constexpr wchar_t ClassName[] = L"LightLauncher.Main.v1";
+constexpr UINT_PTR QuitTimer = 3;
+constexpr UINT QuitTimeoutMs = 3000;
 int scaled(int n, int dpi) { return MulDiv(n, dpi, 96); }
 COLORREF mixColor(COLORREF a, COLORREF b, int shareOfA) {
   shareOfA = std::clamp(shareOfA, 0, 100);
@@ -166,6 +168,7 @@ struct App {
   bool inputTest = false, dragging = false, hotkeyOk = false, trayAdded = false, quitting = false,
        modal = false, smoke = false;
   int smokeStage = 0;
+  ULONGLONG quitDeadline = 0;
   bool resizingSidebar = false, composing = false, trackingLeave = false;
   HWND ghost = nullptr;
   GhostState ghostState;
@@ -204,7 +207,7 @@ struct App {
   bool onDivider(POINT p) const {
     return p.y >= headerHeight() && p.y < bottom() && abs(p.x - sidebar()) <= px(4);
   }
-  // 窗口右/下边缘的缩放手柄宽度，滚动条必须避开这段区域，否则子窗口会吞掉缩放命中。
+  // 窗口边缘的缩放命中宽度。
   int resizeEdge() const { return px(6); }
   int scrollbarWidth() const { return px(12); }
   RECT rectForId(int id) const {
@@ -733,11 +736,7 @@ struct App {
         sizeof(si), SIF_RANGE | SIF_PAGE | SIF_POS, 0, std::max(0, total - 1), (UINT)page, scroll,
         0};
     if (scrollbar) {
-      // 滚动条必须让出窗口右边缘的缩放手柄：子窗口会拦截该区域的命中测试，
-      // 贴边放置会导致右边缘完全无法拖动改变宽度。
-      int left = width - resizeEdge() - px(2) - scrollbarWidth();
-      left = std::max(sidebar() + px(8), left);
-      MoveWindow(scrollbar, left, top(), scrollbarWidth(), page, TRUE);
+      MoveWindow(scrollbar, width - scrollbarWidth(), top(), scrollbarWidth(), page, TRUE);
       SetScrollInfo(scrollbar, SB_CTL, &si, TRUE);
       ShowWindow(scrollbar, total > page ? SW_SHOW : SW_HIDE);
     }
@@ -793,7 +792,7 @@ struct App {
     NOTIFYICONDATAW n{sizeof(n)};
     n.hWnd = hwnd;
     n.uID = 1;
-    n.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+    n.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
     n.uCallbackMessage = WM_TRAY;
     n.hIcon = LoadIconW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(101));
     wcscpy_s(n.szTip, L"Light Launcher — 轻量启动器");
@@ -1143,7 +1142,8 @@ struct App {
     fields[terminalFormat].requiredTokens = {L"%SHELL%", L"%SHELL_ARGS%"};
     const std::vector<std::wstring> pages{L"常规", L"窗口与搜索", L"外观", L"字体", L"终端"};
     modal = true;
-    bool accepted = form(hwnd, font, L"设置 · Light Launcher", fields, false, test, pages, initialPage);
+    bool accepted = form(hwnd, font, L"设置 · Light Launcher · 主窗口按两次 Ctrl+Q 退出",
+                         fields, false, test, pages, initialPage);
     modal = false;
     if (test || !accepted) return accepted;
     auto checked = [&](int n) { return fields[n].value == L"1"; };
@@ -1236,7 +1236,7 @@ struct App {
       entry(help, 7, L"关于 Light Launcher");
       AppendMenuW(menu, MF_POPUP, (UINT_PTR)help, L"帮助");
       separator(menu);
-      entry(menu, 8, L"退出启动器");
+      entry(menu, 8, L"退出启动器\tCtrl+Q ×2");
     } else if (point.x >= 0 && point.x < sidebar() && point.y >= headerHeight()) {
       entry(menu, 3, L"新建分类…");
       if (cat) {
@@ -1716,7 +1716,8 @@ struct App {
     SelectObject(dc, regionFonts[StatusText]);
     SetTextColor(dc, textColor(StatusText));
     // 悬停项目时状态栏临时显示该项目名称，移开鼠标后恢复常规提示。
-    drawText(dc, hoverStatus.empty() ? status : hoverStatus,
+    drawText(dc, quitDeadline ? L"再次按 Ctrl+Q 退出启动器（3 秒内）"
+                              : (hoverStatus.empty() ? status : hoverStatus),
              {px(12), bottom(), width - px(12), height});
     BitBlt(dst, 0, 0, width, height, dc, 0, 0, SRCCOPY);
     SelectObject(dc, old);
@@ -1725,10 +1726,29 @@ struct App {
     if (!supplied)
       EndPaint(hwnd, &ps);
   }
+  void cancelQuit() {
+    if (!quitDeadline)
+      return;
+    quitDeadline = 0;
+    KillTimer(hwnd, QuitTimer);
+    InvalidateRect(hwnd, nullptr, FALSE);
+  }
   bool localShortcut(WPARAM key, bool control, bool repeat = false) {
-    if (modal || !control || (key != 'L' && key != 'T' && key != VK_OEM_COMMA))
+    if (modal || !control || (key != 'L' && key != 'T' && key != 'Q' && key != VK_OEM_COMMA))
       return false;
-    if (key == 'L') {
+    if (key == 'Q') {
+      if (!repeat) {
+        auto now = GetTickCount64();
+        if (now < quitDeadline) {
+          quitting = true;
+          DestroyWindow(hwnd);
+        } else {
+          quitDeadline = now + QuitTimeoutMs;
+          SetTimer(hwnd, QuitTimer, QuitTimeoutMs, nullptr);
+          InvalidateRect(hwnd, nullptr, FALSE);
+        }
+      }
+    } else if (key == 'L') {
       SetFocus(search);
       SendMessageW(search, EM_SETSEL, 0, -1);
     } else if (key == VK_OEM_COMMA) {
@@ -2261,8 +2281,8 @@ struct App {
       GetWindowRect(scrollbar, &bar);
       POINT barPoint{bar.left, bar.top};
       ScreenToClient(hwnd, &barPoint);
-      if (barPoint.x + (bar.right - bar.left) > width - resizeEdge()) {
-        fail("scrollbar covers right resize border");
+      if (barPoint.x + (bar.right - bar.left) != width) {
+        fail("scrollbar is not flush with right edge");
         return;
       }
       POINT rightEdge{width - 2, (top() + bottom()) / 2};
@@ -2467,24 +2487,50 @@ struct App {
         fail("second hotkey dispatch did not restore window");
         return;
       }
+      if (!localShortcut('Q', true) || !quitDeadline || !localShortcut('Q', true, true) ||
+          !IsWindow(hwnd)) {
+        fail("Ctrl+Q confirmation and repeat suppression");
+        return;
+      }
+      quitDeadline = GetTickCount64() - 1;
+      SendMessageW(hwnd, WM_TIMER, QuitTimer, 0);
+      if (quitDeadline || !localShortcut('Q', true) || !IsWindow(hwnd)) {
+        fail("Ctrl+Q confirmation expiry");
+        return;
+      }
+      KillTimer(hwnd, 99);
+      localShortcut('Q', true);
+      if (IsWindow(hwnd)) {
+        fail("second Ctrl+Q did not exit");
+        return;
+      }
       std::ofstream(base / L"smoke-result.txt")
           << "PASS: window; full-width search box below caption; half-letter plus space text indent; d3d3d3 "
              "search bar; dwm frame "
              "border off; client area covers the whole window from the first layout; pinyin search; "
              "background save; hotkey "
              "registration; updated hint; empty sidebar menu; drag/drop; async icons; broker "
-             "message dispatch; local shortcut actions (Ctrl+L / Ctrl+T / Ctrl+,); topmost "
+             "message dispatch; local shortcut actions (Ctrl+L / Ctrl+T / Ctrl+, / Ctrl+Q twice); topmost "
              "style/repeat; tab result navigation; hover name in status bar; category wrap/hit "
              "testing; region fonts; large editor; tooltips; grouped search; right edge resize; drag "
              "ghost/fade/drop highlight; settings pages/validation/dependencies; context menus; "
              "hide/restore; screenshots. "
              "Physical keyboard verification is separate.\n";
-      KillTimer(hwnd, 99);
-      DestroyWindow(hwnd);
     }
   }
 };
 
+LRESULT CALLBACK ScrollbarProc(HWND w, UINT m, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR ref) {
+  auto a = (App *)ref;
+  // 贴边绘制，缩放命中仍由主窗口处理。
+  if (m == WM_NCHITTEST && !IsZoomed(a->hwnd) && !a->model.settings.lockSize) {
+    POINT p{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+    ScreenToClient(a->hwnd, &p);
+    if (p.x > a->width - a->resizeEdge())
+      return HTTRANSPARENT;
+  }
+  return DefSubclassProc(w, m, wp, lp);
+}
 LRESULT CALLBACK SearchProc(HWND w, UINT m, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR ref) {
   auto a = (App *)ref;
   if (m == WM_IME_STARTCOMPOSITION) {
@@ -2526,6 +2572,7 @@ LRESULT CALLBACK MainProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
                         100, 25, w, (HMENU)100, GetModuleHandleW(nullptr), nullptr);
     a->scrollbar = CreateWindowW(L"SCROLLBAR", nullptr, WS_CHILD | SBS_VERT, 0, 0, 12, 100, w,
                                  (HMENU)101, GetModuleHandleW(nullptr), nullptr);
+    SetWindowSubclass(a->scrollbar, ScrollbarProc, 1, (DWORD_PTR)a);
     SendMessageW(a->search, EM_SETCUEBANNER, TRUE, (LPARAM)L"直接输入搜索…");
     SendMessageW(a->search, WM_SETFONT, (WPARAM)a->regionFonts[SearchText], TRUE);
     a->applySearchMetrics();
@@ -2714,6 +2761,9 @@ LRESULT CALLBACK MainProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
       KillTimer(w, 2);
       if (!a->composing)
         a->refresh();
+    } else if (wp == QuitTimer) {
+      if (GetTickCount64() >= a->quitDeadline)
+        a->cancelQuit();
     } else if (wp == 99)
       a->smokeTest();
     return 0;
@@ -2810,8 +2860,11 @@ LRESULT CALLBACK MainProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
     break;
   case WM_ACTIVATE:
     a->repaintSearch();
-    if (LOWORD(wp) == WA_INACTIVE && a->model.settings.hideBlur && !a->modal)
-      a->hide();
+    if (LOWORD(wp) == WA_INACTIVE) {
+      a->cancelQuit();
+      if (a->model.settings.hideBlur && !a->modal)
+        a->hide();
+    }
     return 0;
   case WM_LBUTTONDOWN: {
     POINT p{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
