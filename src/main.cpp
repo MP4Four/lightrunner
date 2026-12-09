@@ -9,6 +9,7 @@
 #include <fstream>
 #include <gdiplus.h>
 #include <map>
+#include <tuple>
 #include <memory>
 #include <objbase.h>
 #include <objidl.h>
@@ -113,7 +114,11 @@ LRESULT CALLBACK DragGhostProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
 struct Palette {
   COLORREF header = RGB(231, 231, 231), sidebar = RGB(233, 233, 233), body = RGB(255, 255, 255),
            text = RGB(87, 87, 87), selected = RGB(207, 207, 207), hover = RGB(241, 241, 241),
-           searchBar = RGB(211, 211, 211);
+           searchBar = RGB(211, 211, 211), searchIdle = RGB(231, 231, 231), categoryText = RGB(87, 87, 87);
+  bool categoryTextCustom = false;
+  std::array<COLORREF *, ThemeColorCount> colors() {
+    return {&header, &sidebar, &body, &text, &selected, &hover, &searchBar, &searchIdle, &categoryText};
+  }
 };
 // 拖动落点：category 非 0 表示移动到该分类；item 非 0 表示文件夹或排序目标。
 // mode：0 分类/默认，1 放入文件夹，2 插入到目标之前，3 插入到目标之后。
@@ -132,7 +137,7 @@ struct App {
     return activeHotkey ? hotkeyText(activeHotkey, activeModifiers) + L" 唤醒"
                         : L"快捷键未生效，请在设置 → 常规中检查";
   }
-  HWND hwnd = nullptr, search = nullptr, scrollbar = nullptr, testHost = nullptr;
+  HWND hwnd = nullptr, search = nullptr, scrollbar = nullptr, categoryScrollbar = nullptr, testHost = nullptr;
   bool idleTest = false;
   HFONT font = nullptr, smallFont = nullptr;
   std::array<HFONT, TextRegionCount> regionFonts{};
@@ -140,7 +145,13 @@ struct App {
   std::vector<int> categoryHeights;
   std::vector<std::vector<std::wstring>> categoryLabels;
   int categoryContentHeight = 0;
+  bool categoryOverflow = false;
+  struct ScrollVisual { bool hovered = false, dragging = false; int grabOffset = 0; };
+  ScrollVisual itemScrollVisual, categoryScrollVisual;
+  int categoryScrollOpacity = 0;
+  ULONGLONG categoryScrollDeadline = 0;
   COLORREF textColor(TextRegion region) const {
+    if (region == CategoryText && palette.categoryTextCustom) return palette.categoryText;
     int color = model.settings.textStyles[region].color;
     return color < 0 ? palette.text : (COLORREF)color;
   }
@@ -178,7 +189,19 @@ struct App {
   DropTarget dropTarget;
   Palette palette;
   COLORREF accentColor = RGB(66, 133, 205), accentFill = RGB(228, 238, 250);
-  std::wstring status, query, hoverStatus;
+  std::wstring status, query, hoverStatus, errorStatus, hotkeyError;
+  HDC paintDC = nullptr;
+  HBITMAP paintBitmap = nullptr;
+  HBRUSH searchBrush = nullptr;
+  COLORREF searchBrushColor = CLR_INVALID;
+  HGDIOBJ paintOriginal = nullptr;
+  int paintWidth = 0, paintHeight = 0, captionHover = 0;
+  std::map<std::tuple<std::wstring, int, int, HFONT>, std::vector<std::wstring>> labelCache;
+  struct BrowseState { int scroll = 0; std::set<int> selection; };
+  std::map<std::pair<int, int>, BrowseState> browseStates;
+  std::pair<int, int> displayedLocation{0, 0};
+  bool displayedSearch = false;
+  bool savePending = false;
   UINT taskbarMessage = 0;
   ULONG_PTR gdip = 0;
   std::unique_ptr<Gdiplus::Image> background;
@@ -188,13 +211,17 @@ struct App {
   // 搜索条与标题行之间留出间距，使输入区与软件名在视觉上分开。
   int searchTop() const { return captionHeight() + px(8); }
   int searchBottom() const { return searchTop() + searchHeight(); }
-  int headerHeight() const { return searchBottom() + px(8); }
+  // 分类区和项目区直接接在搜索栏下方，不再额外留出空白色带。
+  int headerHeight() const { return searchBottom(); }
   // 搜索条横向撑满整个窗口宽度（左右不留内边距），纵向位于标题行下方；
   // 左侧分类栏仍从该行下方开始。
   RECT searchField() const { return {0, searchTop(), width, searchBottom()}; }
+  COLORREF searchForeground() const {
+    return readableTextColor(textColor(SearchText), searchBackground());
+  }
   COLORREF searchBackground() const {
     return GetFocus() == search && GetActiveWindow() == hwnd ? palette.searchBar
-                                                           : RGB(231, 231, 231);
+                                                           : palette.searchIdle;
   }
   void repaintSearch() {
     RECT field = searchField();
@@ -485,6 +512,22 @@ struct App {
     }
     return hint;
   }
+  void updateHeaderTips() {
+    if (!tooltip) return;
+    for (int id = 2; id <= 4; ++id) {
+      TOOLINFOW tip{sizeof(tip)};
+      tip.hwnd = hwnd; tip.uId = id; tip.uFlags = TTF_SUBCLASS;
+      tip.rect = id == 4 ? RECT{0, bottom(), width, height} : captionButton(id - 1);
+      tip.lpszText = const_cast<wchar_t *>(id == 2 ? L"菜单 · Ctrl+, 打开设置" :
+                           id == 3 ? L"隐藏窗口 · 使用唤醒快捷键恢复" : L"状态栏 · 出错时点击查看完整信息");
+      TOOLINFOW existing{sizeof(existing)};
+      existing.hwnd = hwnd; existing.uId = id;
+      if (SendMessageW(tooltip, TTM_GETTOOLINFOW, 0, (LPARAM)&existing))
+        SendMessageW(tooltip, TTM_NEWTOOLRECTW, 0, (LPARAM)&tip);
+      else
+        SendMessageW(tooltip, TTM_ADDTOOLW, 0, (LPARAM)&tip);
+    }
+  }
   void updateTooltip(int id) {
     if (!tooltip)
       return;
@@ -503,7 +546,7 @@ struct App {
       }
     SendMessageW(tooltip, TTM_NEWTOOLRECTW, 0, (LPARAM)&info);
     SendMessageW(tooltip, TTM_UPDATETIPTEXTW, 0, (LPARAM)&info);
-    SendMessageW(tooltip, TTM_ACTIVATE, id != 0, 0);
+    SendMessageW(tooltip, TTM_ACTIVATE, TRUE, 0);
   }
   int itemAt(POINT p) const {
     if (p.y < top() || p.y >= bottom() || p.x < sidebar())
@@ -526,7 +569,75 @@ struct App {
     }
     return 0;
   }
+  const std::vector<std::wstring> &cachedLabel(HDC dc, const std::wstring &text, int availableWidth,
+                                               int maxLines = 0) {
+    auto key = std::make_tuple(text, availableWidth, maxLines, (HFONT)GetCurrentObject(dc, OBJ_FONT));
+    auto found = labelCache.find(key);
+    if (found != labelCache.end())
+      return found->second;
+    if (labelCache.size() >= 4096)
+      labelCache.clear();
+    return labelCache.emplace(std::move(key), wrapLabel(dc, text, availableWidth, maxLines)).first->second;
+  }
+  void invalidateItem(int id) {
+    auto found = std::find(visible.begin(), visible.end(), id);
+    if (found == visible.end()) return;
+    RECT rect = itemRect((int)(found - visible.begin()));
+    RECT viewport{sidebar(), top(), width, bottom()}, clipped{};
+    if (IntersectRect(&clipped, &rect, &viewport))
+      InvalidateRect(hwnd, &clipped, FALSE);
+  }
+  void invalidateStatus() {
+    RECT rect{0, bottom(), width, height};
+    InvalidateRect(hwnd, &rect, FALSE);
+  }
+  const std::wstring &statusText() const {
+    return !errorStatus.empty() ? errorStatus : hoverStatus.empty() ? status : hoverStatus;
+  }
+  void reportError(const std::wstring &text) {
+    errorStatus = text;
+    invalidateStatus();
+  }
+  RECT captionButton(int button) const {
+    return {width - px(button == 1 ? 115 : 58), 0,
+            button == 1 ? width - px(58) : width, captionHeight()};
+  }
+  void setCaptionHover(int button) {
+    if (captionHover == button) return;
+    for (int id : {captionHover, button})
+      if (id) { auto rect = captionButton(id); InvalidateRect(hwnd, &rect, FALSE); }
+    captionHover = button;
+  }
+  void releasePaintBuffer() {
+    if (paintDC) {
+      SelectObject(paintDC, paintOriginal);
+      DeleteObject(paintBitmap);
+      DeleteDC(paintDC);
+    }
+    paintDC = nullptr;
+    paintBitmap = nullptr;
+  }
+  void requestViewportIcons() {
+    if (!iconWorker) return;
+    std::vector<Item> tasks;
+    // First the viewport, then one screen of nearby content. Queue replacement drops stale work.
+    int page = std::max(1, bottom() - top());
+    for (int pass = 0; pass < 2; ++pass)
+      for (size_t n = 0; n < visible.size(); ++n) {
+        RECT rect = itemRect((int)n);
+        bool onScreen = rect.bottom > top() && rect.top < bottom();
+        bool nearby = rect.bottom > top() - page && rect.top < bottom() + page;
+        if ((pass == 0 ? !onScreen : onScreen || !nearby) || icons.contains(visible[n])) continue;
+        auto item = model.find(visible[n]);
+        if (item && item->kind == "app") {
+          requested.insert(item->id);
+          tasks.push_back(*item);
+        }
+      }
+    iconWorker->prioritize(tasks);
+  }
   void fonts() {
+    labelCache.clear();
     if (font)
       DeleteObject(font);
     if (smallFont)
@@ -581,12 +692,19 @@ struct App {
     SendMessageW(search, EM_SETMARGINS, EC_LEFTMARGIN, MAKELPARAM(indent, 0));
   }
   void save() {
-    if (!saver)
-      return;
+    if (!saver) return;
+    savePending = true;
+    if (smoke) flushSave();
+    else SetTimer(hwnd, 4, 250, nullptr);
+  }
+  void flushSave() {
+    KillTimer(hwnd, 4);
+    if (!saver || !savePending) return;
+    savePending = false;
     try {
       saver->submit(serialize(model));
     } catch (...) {
-      status = L"无法保存配置";
+      reportError(L"无法保存配置");
       InvalidateRect(hwnd, nullptr, FALSE);
     }
   }
@@ -594,11 +712,25 @@ struct App {
     KillTimer(hwnd, 2);
     setHover(0);
     updateTooltip(0);
+    BrowseState previousBrowse{scroll, selection};
     if (reset) {
       scroll = 0;
       selection.clear();
     }
-    query = textOf(search);
+    auto nextQuery = textOf(search);
+    auto location = std::make_pair(category, folder);
+    bool navigating = displayedLocation != location || displayedSearch != !nextQuery.empty();
+    if (navigating && !displayedSearch && displayedLocation.first) {
+      // refresh() may reset the view, so use the saved pre-reset state below.
+      browseStates[displayedLocation] = previousBrowse;
+    }
+    query = std::move(nextQuery);
+    if (navigating && query.empty()) {
+      auto found = browseStates.find(location);
+      if (found != browseStates.end()) { scroll = found->second.scroll; selection = found->second.selection; }
+    }
+    displayedLocation = location;
+    displayedSearch = !query.empty();
     visible.clear();
     searchResults.clear();
     if (!query.empty()) {
@@ -610,16 +742,10 @@ struct App {
       for (auto &i : model.items)
         if (i.category == category && i.parent == folder)
           visible.push_back(i.id);
-    std::unordered_map<int, const Item *> itemsById;
-    itemsById.reserve(model.items.size());
-    for (auto &item : model.items)
-      itemsById.emplace(item.id, &item);
-    for (int id : visible) {
-      auto found = itemsById.find(id);
-      if (found != itemsById.end() && found->second->kind == "app" && requested.insert(id).second) {
-        iconWorker->request(*found->second);
-      }
-    }
+    model.rebuildItemIndex();
+    std::erase_if(selection, [&](int id) {
+      return std::find(visible.begin(), visible.end(), id) == visible.end();
+    });
     layout();
     InvalidateRect(hwnd, nullptr, FALSE);
   }
@@ -663,11 +789,72 @@ struct App {
   }
   // 底部状态栏优先显示鼠标悬停项目的名称；离开该项目后回落为常规状态文本。
   void setHover(int id) {
+    if (hoverId != id) { invalidateItem(hoverId); invalidateItem(id); invalidateStatus(); }
     hoverId = id;
     hoverStatus.clear();
     const Item *item = id ? model.find(id) : nullptr;
     if (item)
       hoverStatus = item->name;
+  }
+  ScrollVisual &scrollVisual(HWND bar) {
+    return bar == categoryScrollbar ? categoryScrollVisual : itemScrollVisual;
+  }
+  RECT scrollThumb(HWND bar) {
+    RECT rect{};
+    GetClientRect(bar, &rect);
+    SCROLLINFO info{sizeof(info), SIF_ALL};
+    GetScrollInfo(bar, SB_CTL, &info);
+    int track = std::max(1L, rect.bottom - px(8));
+    int total = std::max(1, info.nMax - info.nMin + 1);
+    int thumb = std::clamp(MulDiv(track, (int)info.nPage, total), std::min(px(24), track), track);
+    int range = std::max(0, info.nMax - (int)info.nPage + 1 - info.nMin);
+    int y = px(4) + (range ? MulDiv(info.nPos - info.nMin, track - thumb, range) : 0);
+    int size = px(scrollVisual(bar).hovered || scrollVisual(bar).dragging ? 8 : 6);
+    int x = (rect.right - size) / 2;
+    return {x, y, x + size, y + thumb};
+  }
+  void revealCategoryScrollbar() {
+    if (!categoryOverflow || !categoryScrollbar) return;
+    categoryScrollOpacity = 100;
+    categoryScrollDeadline = GetTickCount64() + 1000;
+    ShowWindow(categoryScrollbar, SW_SHOWNOACTIVATE);
+    InvalidateRect(categoryScrollbar, nullptr, FALSE);
+    SetTimer(hwnd, 5, 40, nullptr);
+  }
+  void tickCategoryScrollbar() {
+    if (categoryScrollVisual.dragging || categoryScrollVisual.hovered) {
+      categoryScrollDeadline = GetTickCount64() + 1000;
+      return;
+    }
+    if (GetTickCount64() < categoryScrollDeadline) return;
+    categoryScrollOpacity = std::max(0, categoryScrollOpacity - 16);
+    if (!categoryScrollOpacity) {
+      ShowWindow(categoryScrollbar, SW_HIDE);
+      KillTimer(hwnd, 5);
+    } else
+      InvalidateRect(categoryScrollbar, nullptr, FALSE);
+  }
+  void scrollBarTo(HWND bar, int next) {
+    if (bar == categoryScrollbar) setCategoryScroll(next, true);
+    else {
+      scroll = next;
+      layout();
+      RECT rect{sidebar(), top(), width, bottom()};
+      InvalidateRect(hwnd, &rect, FALSE);
+    }
+    InvalidateRect(bar, nullptr, FALSE);
+  }
+  void setCategoryScroll(int next, bool reveal = false) {
+    int page = std::max(1, bottom() - headerHeight());
+    catScroll = std::clamp(next, 0, std::max(0, categoryContentHeight - page));
+    if (categoryScrollbar) {
+      SCROLLINFO info{sizeof(info), SIF_RANGE | SIF_PAGE | SIF_POS, 0,
+                     std::max(0, categoryContentHeight - 1), (UINT)page, catScroll, 0};
+      SetScrollInfo(categoryScrollbar, SB_CTL, &info, FALSE);
+    }
+    if (reveal) revealCategoryScrollbar();
+    RECT rect{0, headerHeight(), sidebar(), bottom()};
+    InvalidateRect(hwnd, &rect, FALSE);
   }
   void layout() {
     setHover(0);
@@ -685,21 +872,38 @@ struct App {
     int editHeight = std::min((int)(field.bottom - field.top), searchTextHeight);
     int editTop = field.top + (field.bottom - field.top - editHeight) / 2;
     MoveWindow(search, field.left, editTop, field.right - field.left, editHeight, TRUE);
-    categoryHeights.clear();
-    categoryLabels.clear();
-    categoryContentHeight = 0;
     HDC dc = GetDC(hwnd);
     auto previous = SelectObject(dc, regionFonts[CategoryText]);
-    for (auto &entry : model.categories) {
-      auto lines = wrapLabel(dc, entry.name, sidebar() - px(20));
-      int h = std::max(px(44), (int)lines.size() * lineHeights[CategoryText] + px(16));
-      categoryHeights.push_back(h);
-      categoryLabels.push_back(std::move(lines));
-      categoryContentHeight += h;
-    }
+    auto measureCategories = [&](int reservedWidth) {
+      categoryHeights.clear();
+      categoryLabels.clear();
+      categoryContentHeight = 0;
+      for (auto &entry : model.categories) {
+        auto lines = cachedLabel(dc, entry.name, sidebar() - px(20) - reservedWidth);
+        int h = std::max(px(44), (int)lines.size() * lineHeights[CategoryText] + px(16));
+        categoryHeights.push_back(h);
+        categoryLabels.push_back(std::move(lines));
+        categoryContentHeight += h;
+      }
+    };
+    int categoryPage = std::max(1, bottom() - headerHeight());
+    measureCategories(0);
+    categoryOverflow = categoryContentHeight > categoryPage;
+    if (categoryOverflow) measureCategories(scrollbarWidth() + px(1));
     SelectObject(dc, previous);
     ReleaseDC(hwnd, dc);
-    catScroll = std::clamp(catScroll, 0, std::max(0, categoryContentHeight - (bottom() - headerHeight())));
+    setCategoryScroll(catScroll);
+    if (categoryScrollbar) {
+      MoveWindow(categoryScrollbar, sidebar() - scrollbarWidth() - px(1), headerHeight(),
+                 scrollbarWidth(), categoryPage, TRUE);
+      if (!categoryOverflow) {
+        categoryScrollOpacity = 0;
+        categoryScrollVisual = {};
+        KillTimer(hwnd, 5);
+      }
+      ShowWindow(categoryScrollbar, categoryOverflow && categoryScrollOpacity ? SW_SHOWNOACTIVATE : SW_HIDE);
+      InvalidateRect(categoryScrollbar, nullptr, FALSE);
+    }
     itemRects.clear();
     searchGroups.clear();
     int cols = columns(), cw = (width - sidebar() - px(32)) / cols;
@@ -707,8 +911,6 @@ struct App {
       cw = std::min(cw, std::max(px(79), px(model.settings.iconSize + 16)));
     int y = px(8), column = 0;
     size_t groupIndex = 0, nextGroupStart = 0;
-    std::unordered_map<int, const Item *> layoutItems;
-    for (const auto &item : model.items) layoutItems.emplace(item.id, &item);
     for (size_t n = 0; n < visible.size(); ++n) {
       if (groupIndex < searchResults.size() && n == nextGroupStart) {
         if (column) { y += cellH(); column = 0; }
@@ -717,8 +919,8 @@ struct App {
         nextGroupStart += group.items.size();
         y += std::max(px(38), lineHeights[CategoryText] + px(12));
       }
-      auto entry = layoutItems.find(visible[n]);
-      if (entry != layoutItems.end() && entry->second->kind == "title") {
+      auto entry = model.find(visible[n]);
+      if (entry && entry->kind == "title") {
         if (column) { y += cellH(); column = 0; }
         int headingHeight = std::max(px(38), lineHeights[CategoryText] + px(14));
         itemRects.push_back({sidebar() + px(12), y, width - px(20), y + headingHeight});
@@ -737,34 +939,76 @@ struct App {
         0};
     if (scrollbar) {
       MoveWindow(scrollbar, width - scrollbarWidth(), top(), scrollbarWidth(), page, TRUE);
-      SetScrollInfo(scrollbar, SB_CTL, &si, TRUE);
+      SetScrollInfo(scrollbar, SB_CTL, &si, FALSE);
       ShowWindow(scrollbar, total > page ? SW_SHOW : SW_HIDE);
+      InvalidateRect(scrollbar, nullptr, FALSE);
     }
+    requestViewportIcons();
+    updateHeaderTips();
   }
-  void applyTheme() {
-    palette = {};
-    if (!model.settings.theme.empty()) {
-      try {
-        std::ifstream f(base / L"themes" / model.settings.theme);
-        auto j = nlohmann::json::parse(f);
-        auto c = [&](const char *key, COLORREF fallback) {
-          auto n = j.value(key, 0u);
-          return n ? RGB(n & 255, (n >> 8) & 255, (n >> 16) & 255) : fallback;
+  void applyPaletteOverrides(Palette &result, const Settings &settings) {
+    auto channels = result.colors();
+    for (size_t n = 0; n < channels.size(); ++n)
+      if (settings.themeColors[n] >= 0) *channels[n] = (COLORREF)settings.themeColors[n];
+    if (settings.themeColors[ThemeCategoryText] >= 0) result.categoryTextCustom = true;
+    if (!result.categoryTextCustom)
+      result.categoryText = settings.textStyles[CategoryText].color >= 0
+                              ? (COLORREF)settings.textStyles[CategoryText].color : result.text;
+  }
+  Palette readPalette(const Settings &settings) {
+    Palette result;
+    if (!settings.theme.empty()) {
+      std::ifstream input(base / L"themes" / settings.theme);
+      auto data = nlohmann::json::parse(input);
+      if (data.contains("launcherPalette")) {
+        const auto &values = data.at("launcherPalette");
+        if (!values.is_array() || values.size() != ThemeColorCount)
+          throw std::runtime_error("Invalid palette scheme");
+        auto channels = result.colors();
+        for (size_t n = 0; n < channels.size(); ++n) {
+          int color = values[n].get<int>();
+          if (color < 0 || color > 0xffffff) throw std::runtime_error("Invalid palette color");
+          *channels[n] = (COLORREF)color;
+        }
+        result.categoryTextCustom = true;
+      } else {
+        auto color = [&](const char *key, COLORREF fallback) {
+          auto value = data.value(key, 0u);
+          return value ? RGB(value & 255, (value >> 8) & 255, (value >> 16) & 255) : fallback;
         };
-        palette.header = c("top_bj", palette.header);
-        palette.sidebar = c("left_bj_nil", palette.sidebar);
-        palette.body = c("right_bj_nil", palette.body);
-        palette.text = c("global_text", palette.text);
-        palette.selected = RGB((GetRValue(palette.sidebar) * 3 + GetRValue(palette.text)) / 4,
-                               (GetGValue(palette.sidebar) * 3 + GetGValue(palette.text)) / 4,
-                               (GetBValue(palette.sidebar) * 3 + GetBValue(palette.text)) / 4);
-        palette.hover = RGB((GetRValue(palette.body) * 7 + GetRValue(palette.text)) / 8,
-                            (GetGValue(palette.body) * 7 + GetGValue(palette.text)) / 8,
-                            (GetBValue(palette.body) * 7 + GetBValue(palette.text)) / 8);
-      } catch (...) {
-        status = L"主题读取失败，已使用默认外观";
+        result.header = color("top_bj", result.header);
+        result.sidebar = color("left_bj_nil", result.sidebar);
+        result.body = color("right_bj_nil", result.body);
+        result.text = color("global_text", result.text);
+        result.selected = mixColor(result.sidebar, result.text, 75);
+        result.hover = RGB((GetRValue(result.body) * 7 + GetRValue(result.text)) / 8,
+                           (GetGValue(result.body) * 7 + GetGValue(result.text)) / 8,
+                           (GetBValue(result.body) * 7 + GetBValue(result.text)) / 8);
       }
     }
+    applyPaletteOverrides(result, settings);
+    return result;
+  }
+  bool savePaletteScheme(const Palette &colors, const std::wstring &name,
+                         const fs::path &path, std::wstring &error) {
+    auto snapshot = colors;
+    nlohmann::json data{{"displayName", utf8(name)}, {"launcherPalette", nlohmann::json::array()}};
+    for (auto color : snapshot.colors()) data["launcherPalette"].push_back(*color);
+    std::error_code ec;
+    fs::create_directories(path.parent_path(), ec);
+    if (ec) { error = L"无法创建主题目录。"; return false; }
+    return atomicSave(path, data.dump(2), error);
+  }
+  void repaintPalette() {
+    InvalidateRect(hwnd, nullptr, FALSE);
+    repaintSearch();
+    if (scrollbar) InvalidateRect(scrollbar, nullptr, FALSE);
+    if (categoryScrollbar) InvalidateRect(categoryScrollbar, nullptr, FALSE);
+    RedrawWindow(hwnd, nullptr, nullptr, RDW_UPDATENOW | RDW_ALLCHILDREN);
+  }
+  void applyTheme() {
+    try { palette = readPalette(model.settings); }
+    catch (...) { palette = {}; reportError(L"主题读取失败，已使用默认外观"); }
     background.reset();
     ++backgroundGeneration;
     DWORD tint = 0;
@@ -801,7 +1045,7 @@ struct App {
       n.uVersion = NOTIFYICON_VERSION_4;
       Shell_NotifyIconW(NIM_SETVERSION, &n);
     } else {
-      status = L"托盘不可用，关闭按钮将最小化窗口";
+      reportError(L"托盘不可用，关闭按钮将最小化窗口");
     }
   }
   void hide() {
@@ -844,13 +1088,13 @@ struct App {
       folder = id;
       category = i->category;
       SetWindowTextW(search, L"");
-      refresh();
+      refresh(false);
       return;
     }
     if (i->kind != "app")
       return;
     if (!launch(*i, base, admin, location, terminal, &model.settings)) {
-      status = L"启动请求失败：" + errorText(GetLastError());
+      reportError(L"启动请求失败：" + errorText(GetLastError()));
       InvalidateRect(hwnd, nullptr, FALSE);
       return;
     }
@@ -1059,7 +1303,15 @@ struct App {
     for (auto &entry : fs::directory_iterator(base / L"themes", ec))
       if (entry.path().extension() == L".json") files.push_back(entry.path().filename().wstring());
     std::sort(files.begin() + 1, files.end());
-    for (size_t n = 1; n < files.size(); ++n) themes.push_back(fs::path(files[n]).stem().wstring());
+    for (size_t n = 1; n < files.size(); ++n) {
+      std::wstring name = fs::path(files[n]).stem().wstring();
+      try {
+        std::ifstream input(base / L"themes" / files[n]);
+        auto data = nlohmann::json::parse(input);
+        if (data.contains("displayName")) name = L"自定义 · " + wide(data.at("displayName").get<std::string>());
+      } catch (...) { /* Keep malformed themes visible so the user can select another. */ }
+      themes.push_back(name);
+    }
     auto theme = std::find(files.begin(), files.end(), draft.theme);
     if (theme == files.end()) {
       files.push_back(draft.theme);
@@ -1130,6 +1382,9 @@ struct App {
                       n == 0 ? L"区域字体" : L"", n == 0 ? L"点击右侧按钮选择字体、字号和文字颜色。" : L"");
       fields[field].style = style;
       fields[field].inheritedColor = palette.text;
+      fields[field].searchPreview = n == SearchText;
+      fields[field].previewBackground = n == SearchText ? palette.searchIdle :
+          n == CategoryText ? palette.sidebar : n == ItemText ? palette.body : palette.header;
     }
     int themeText = add(3, L"保存时让所有文字颜色跟随主题", L"0", 1, L"恢复默认");
     int resetFonts = add(3, L"保存时恢复全部默认字体", L"0", 1, L"", L"上述操作在点击“保存”后生效。");
@@ -1140,12 +1395,130 @@ struct App {
     int terminalFormat = add(4, L"新标签页参数", draft.terminalFormat, 0, L"终端适配",
                              L"Windows Terminal：-w 0 new-tab %SHELL% %SHELL_ARGS%\n其他终端须按其参数格式配置，并保留这两个占位符。");
     fields[terminalFormat].requiredTokens = {L"%SHELL%", L"%SHELL_ARGS%"};
-    const std::vector<std::wstring> pages{L"常规", L"窗口与搜索", L"外观", L"字体", L"终端"};
+    auto previewSettings = original;
+    Palette originalPalette = palette, previewPalette = palette, presetPalette;
+    auto presetSettings = original;
+    presetSettings.themeColors.fill(-1);
+    try { presetPalette = readPalette(presetSettings); } catch (...) { presetPalette = {}; }
+    auto originalAccent = accentColor, originalAccentFill = accentFill;
+    int colorThemeIndex = add(5, L"配色主题", std::to_wstring(ti), 2, L"主题预设", L"选择现有主题后可继续微调下方颜色。", themes);
+    int colorPreview = add(5, L"", L"", 6, L"实时预览",
+        L"选择颜色后立即预览，无需保存；取消或关闭设置会恢复原配色。保存后下次启动继续使用。");
+    fields[colorPreview].paintPreview = [&](HDC dc, RECT rect) {
+      auto &p = previewPalette;
+      fill(dc, rect, p.body);
+      int row = px(28), left = rect.left, right = rect.right;
+      auto text = [&](const wchar_t *label, RECT area, COLORREF color) {
+        SetTextColor(dc, color);
+        area.left += px(10);
+        DrawTextW(dc, label, -1, &area, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+      };
+      RECT title{left, rect.top, right, rect.top + row};
+      fill(dc, title, p.header); text(L"Light Launcher", title, p.text);
+      RECT searchArea{left, title.bottom, right, title.bottom + row};
+      RECT idleArea = searchArea, focusedArea = searchArea;
+      idleArea.right = (left + right) / 2;
+      focusedArea.left = idleArea.right;
+      fill(dc, idleArea, p.searchIdle); text(L"未聚焦 · 输入搜索…", idleArea, readableTextColor(p.text, p.searchIdle));
+      fill(dc, focusedArea, p.searchBar); text(L"聚焦 · 输入搜索…", focusedArea, readableTextColor(p.text, p.searchBar));
+      RECT sidebarArea{left, searchArea.bottom, left + px(110), rect.bottom};
+      fill(dc, sidebarArea, p.sidebar); text(L"常用分类", sidebarArea, p.categoryText);
+      RECT selectedArea{sidebarArea.right + px(8), searchArea.bottom + px(8), right - px(8), searchArea.bottom + row + px(8)};
+      fill(dc, selectedArea, p.selected); text(L"选中项目", selectedArea, p.text);
+      RECT hoverArea = selectedArea; OffsetRect(&hoverArea, 0, row + px(6));
+      fill(dc, hoverArea, p.hover); text(L"悬停项目", hoverArea, p.text);
+    };
+    const wchar_t *colorNames[] = {L"标题与状态栏", L"分类区背景", L"项目区背景", L"默认文字",
+                                  L"选中项目背景", L"悬停项目背景", L"搜索框聚焦背景", L"搜索框未聚焦背景", L"分类区文字"};
+    int colorStart = (int)fields.size();
+    auto initialColors = previewPalette.colors();
+    for (int n = 0; n < ThemeColorCount; ++n)
+      add(5, colorNames[n], std::to_wstring(*initialColors[n]), 5, n == 0 ? L"颜色编辑" : L"");
+    fields[colorStart + ThemeCategoryText].hint = L"此处设置优先于字体页的分类文字颜色；恢复主题默认配色后重新跟随字体设置。";
+    int saveScheme = add(5, L"保存方案", L"保存为自定义配色方案…", 7, L"配色方案",
+                         L"将当前预览颜色另存为命名方案，原有主题不受影响。");
+    int resetColors = add(5, L"恢复配色", L"恢复此主题默认配色", 7);
+    bool liveColorVerified = false;
+    const auto previewOriginalData = test ? serialize(model) : std::string();
+    auto previewChanged = [&](std::vector<Field> &values, int changed) {
+      if (changed == saveScheme) {
+        HWND settingsWindow = GetAncestor(values[saveScheme].control, GA_ROOT);
+        std::vector<Field> nameFields{{L"方案名称", L"我的配色"}};
+        nameFields[0].required = true;
+        if (!form(settingsWindow, font, L"保存自定义配色方案", nameFields)) return;
+        std::wstring name = nameFields[0].value;
+        if (name.size() > 80) {
+          MessageBoxW(settingsWindow, L"方案名称请控制在 80 个字符以内。", L"保存方案", MB_OK);
+          return;
+        }
+        FILETIME time{}; GetSystemTimeAsFileTime(&time);
+        ULARGE_INTEGER stamp{}; stamp.LowPart = time.dwLowDateTime; stamp.HighPart = time.dwHighDateTime;
+        auto filename = L"Custom-" + std::to_wstring(stamp.QuadPart) + L".json";
+        std::wstring error;
+        if (!savePaletteScheme(previewPalette, name, base / L"themes" / filename, error)) {
+          MessageBoxW(settingsWindow, error.c_str(), L"保存方案失败", MB_OK | MB_ICONERROR);
+          return;
+        }
+        files.push_back(filename); themes.push_back(L"自定义 · " + name);
+        int index = (int)files.size() - 1;
+        for (int field : {themeIndex, colorThemeIndex}) {
+          values[field].choices.push_back(themes.back());
+          SendMessageW(values[field].control, CB_ADDSTRING, 0, (LPARAM)themes.back().c_str());
+          SendMessageW(values[field].control, CB_SETCURSEL, index, 0);
+        }
+      }
+      if (changed == colorThemeIndex)
+        SendMessageW(values[themeIndex].control, CB_SETCURSEL,
+                     SendMessageW(values[colorThemeIndex].control, CB_GETCURSEL, 0, 0), 0);
+      else if (changed == themeIndex)
+        SendMessageW(values[colorThemeIndex].control, CB_SETCURSEL,
+                     SendMessageW(values[themeIndex].control, CB_GETCURSEL, 0, 0), 0);
+      int selectedTheme = (int)SendMessageW(values[themeIndex].control, CB_GETCURSEL, 0, 0);
+      if (selectedTheme < 0 || selectedTheme >= (int)files.size()) return;
+      auto next = previewSettings;
+      bool reset = next.theme != files[selectedTheme] || changed == resetColors;
+      next.theme = files[selectedTheme];
+      if (reset) next.themeColors.fill(-1);
+      else if (changed >= colorStart && changed < colorStart + ThemeColorCount)
+        next.themeColors[changed - colorStart] = std::stoi(values[changed].value);
+      try {
+        if (reset) {
+          auto preset = next;
+          preset.themeColors.fill(-1);
+          presetPalette = readPalette(preset);
+        }
+        previewPalette = presetPalette;
+        applyPaletteOverrides(previewPalette, next);
+      } catch (...) { reportError(L"主题读取失败，无法预览该主题"); return; }
+      previewSettings = next;
+      auto colors = previewPalette.colors();
+      for (int n = 0; n < ThemeColorCount; ++n)
+        values[colorStart + n].value = std::to_wstring(*colors[n]);
+      for (int n = 0; n < TextRegionCount; ++n) {
+        values[fontStart + n].inheritedColor = n == CategoryText ? previewPalette.categoryText : previewPalette.text;
+        values[fontStart + n].previewBackground = n == SearchText ? previewPalette.searchIdle :
+            n == CategoryText ? previewPalette.sidebar : n == ItemText ? previewPalette.body : previewPalette.header;
+      }
+      palette = previewPalette;
+      accentFill = mixColor(accentColor, palette.body, 22);
+      if (test && changed >= colorStart && changed < colorStart + ThemeColorCount) {
+        auto live = palette.colors();
+        liveColorVerified |= *live[changed - colorStart] == (COLORREF)std::stoul(values[changed].value) &&
+                             serialize(model) == previewOriginalData;
+      }
+      repaintPalette();
+    };
+    const std::vector<std::wstring> pages{L"常规", L"窗口与搜索", L"外观", L"字体", L"终端", L"配色"};
     modal = true;
     bool accepted = form(hwnd, font, L"设置 · Light Launcher · 主窗口按两次 Ctrl+Q 退出",
-                         fields, false, test, pages, initialPage);
+                         fields, false, test, pages, initialPage, previewChanged);
     modal = false;
-    if (test || !accepted) return accepted;
+    if (test || !accepted) {
+      palette = originalPalette;
+      accentColor = originalAccent; accentFill = originalAccentFill;
+      repaintPalette();
+      return accepted && (!test || liveColorVerified);
+    }
     auto checked = [&](int n) { return fields[n].value == L"1"; };
     auto number = [&](int n) { return std::stoi(fields[n].value); };
     draft.modifiers = mods[number(modifiers)];
@@ -1168,6 +1541,7 @@ struct App {
     draft.iconSize = iconSizes[number(iconSize)];
     draft.lines = number(lines);
     draft.theme = files[number(themeIndex)];
+    draft.themeColors = previewSettings.themeColors;
     draft.background = fields[backgroundField].value;
     draft.backgroundOpacity = number(opacity);
     for (int n = 0; n < TextRegionCount; ++n) draft.textStyles[n] = fields[fontStart + n].style;
@@ -1515,9 +1889,27 @@ struct App {
   void paint(HDC supplied = nullptr) {
     PAINTSTRUCT ps{};
     bool dragActive = dragging && (downId || downCat);
-    HDC dst = supplied ? supplied : BeginPaint(hwnd, &ps), dc = CreateCompatibleDC(dst);
-    HBITMAP bmp = CreateCompatibleBitmap(dst, std::max(1, width), std::max(1, height));
-    auto old = SelectObject(dc, bmp);
+    HRGN updateRegion = nullptr;
+    if (!supplied) {
+      updateRegion = CreateRectRgn(0, 0, 0, 0);
+      GetUpdateRgn(hwnd, updateRegion, FALSE);
+    }
+    HDC dst = supplied ? supplied : BeginPaint(hwnd, &ps);
+    if (!paintDC || paintWidth != width || paintHeight != height) {
+      releasePaintBuffer();
+      paintDC = CreateCompatibleDC(dst);
+      paintBitmap = CreateCompatibleBitmap(dst, std::max(1, width), std::max(1, height));
+      paintOriginal = SelectObject(paintDC, paintBitmap);
+      paintWidth = width; paintHeight = height;
+    }
+    HDC dc = paintDC;
+    int savedDC = SaveDC(dc);
+    RECT dirty = supplied ? RECT{0, 0, width, height} : ps.rcPaint;
+    if (updateRegion) {
+      SelectClipRgn(dc, updateRegion);
+      DeleteObject(updateRegion);
+    } else
+      IntersectClipRect(dc, dirty.left, dirty.top, dirty.right, dirty.bottom);
     SetBkMode(dc, TRANSPARENT);
     SelectObject(dc, font);
     SetTextColor(dc, palette.text);
@@ -1565,6 +1957,7 @@ struct App {
     SetTextColor(dc, textColor(HeaderText));
     fill(dc, {sidebar() - px(1), headerHeight(), sidebar(), bottom()}, palette.selected);
     SelectObject(dc, regionFonts[HeaderText]);
+    if (captionHover) fill(dc, captionButton(captionHover), palette.hover);
     drawText(dc, L"Light Launcher", {headerTextLeft, 0, width - px(120), captionHeight()});
     HPEN pen = CreatePen(PS_SOLID, px(1), palette.text);
     auto oldPen = SelectObject(dc, pen);
@@ -1597,7 +1990,7 @@ struct App {
         fill(dc, r, accentFill);
       RECT row = r;
       r.left += px(10);
-      r.right -= px(10);
+      r.right -= px(10) + (categoryOverflow ? scrollbarWidth() + px(1) : 0);
       paintLabel(dc, categoryLabels[n], r, true);
       if (isCategorySource) {
         RECT inner{row.left + px(2), row.top + px(2), row.right - px(2), row.bottom - px(2)};
@@ -1642,7 +2035,7 @@ struct App {
     SetTextColor(dc, textColor(ItemText));
     for (int k = 0; k < (int)visible.size(); k++) {
       auto r = itemRect(k);
-      if (r.bottom < top() || r.top > bottom())
+      if (r.bottom < top() || r.top > bottom() || !RectVisible(dc, &r))
         continue;
       auto i = model.find(visible[k]);
       if (!i)
@@ -1651,8 +2044,10 @@ struct App {
       InflateRect(&box, -px(3), -px(3));
       bool isSource = dragActive && downId && selection.contains(i->id);
       bool foldTarget = dragActive && dropTarget.item == i->id && dropTarget.mode == 1;
-      if (selection.contains(i->id))
+      if (selection.contains(i->id)) {
         fill(dc, box, palette.selected);
+        fill(dc, {box.left, box.top + px(3), box.left + px(3), box.bottom - px(3)}, accentColor);
+      }
       else if (hoverId == i->id && !dragActive)
         fill(dc, box, palette.hover);
       if (foldTarget)
@@ -1682,7 +2077,7 @@ struct App {
             RECT label =
                 view() == 0 ? RECT{r.left + px(5), y + size + px(6), r.right - px(5), r.bottom - px(4)}
                             : RECT{x + size + px(14), r.top + px(5), r.right - px(8), r.bottom - px(5)};
-            auto lines = wrapLabel(dc, i->name, label.right - label.left,
+            const auto &lines = cachedLabel(dc, i->name, label.right - label.left,
                                    std::clamp(model.settings.lines, 1, 2));
             paintLabel(dc, lines, label, view() == 0, view() != 0);
           }
@@ -1719,10 +2114,9 @@ struct App {
     drawText(dc, quitDeadline ? L"再次按 Ctrl+Q 退出启动器（3 秒内）"
                               : (hoverStatus.empty() ? status : hoverStatus),
              {px(12), bottom(), width - px(12), height});
-    BitBlt(dst, 0, 0, width, height, dc, 0, 0, SRCCOPY);
-    SelectObject(dc, old);
-    DeleteObject(bmp);
-    DeleteDC(dc);
+    RestoreDC(dc, savedDC);
+    BitBlt(dst, dirty.left, dirty.top, dirty.right - dirty.left, dirty.bottom - dirty.top,
+           dc, dirty.left, dirty.top, SRCCOPY);
     if (!supplied)
       EndPaint(hwnd, &ps);
   }
@@ -1771,12 +2165,18 @@ struct App {
     if (!composing && (k == VK_RETURN || k == VK_UP || k == VK_DOWN) && textOf(search) != query)
       refresh();
     if (k == VK_ESCAPE) {
-      if (!textOf(search).empty())
+      if (!textOf(search).empty()) {
         SetWindowTextW(search, L"");
-      else if (folder) {
-        auto i = model.find(folder);
-        folder = i ? i->parent : 0;
-        refresh();
+        return; // Clear the query first, keeping the current input focus.
+      }
+      HWND focus = GetFocus();
+      if (!selection.empty() || (focus && focus != hwnd && IsChild(hwnd, focus))) {
+        for (int id : selection) invalidateItem(id);
+        selection.clear();
+        SetFocus(hwnd); // The top-level window is the neutral keyboard target.
+        setHover(0);
+        updateTooltip(0);
+        repaintSearch();
       } else
         hide();
       return;
@@ -1839,13 +2239,14 @@ struct App {
     SetViewportOrgEx(mem, editRect.left, editRect.top, nullptr);
     SendMessageW(search, WM_PRINT, (WPARAM)mem, PRF_CLIENT | PRF_ERASEBKGND);
     RestoreDC(mem, saved);
-    if (scrollbar && IsWindowVisible(scrollbar)) {
+    for (HWND bar : {scrollbar, categoryScrollbar}) {
+      if (!bar || !IsWindowVisible(bar)) continue;
       RECT barRect{};
-      GetWindowRect(scrollbar, &barRect);
+      GetWindowRect(bar, &barRect);
       MapWindowPoints(nullptr, hwnd, (POINT *)&barRect, 2);
       saved = SaveDC(mem);
       SetViewportOrgEx(mem, barRect.left, barRect.top, nullptr);
-      SendMessageW(scrollbar, WM_PRINT, (WPARAM)mem, PRF_CLIENT | PRF_ERASEBKGND);
+      SendMessageW(bar, WM_PRINT, (WPARAM)mem, PRF_CLIENT | PRF_ERASEBKGND);
       RestoreDC(mem, saved);
     }
     SelectObject(mem, old);
@@ -2001,6 +2402,35 @@ struct App {
         fail("settings pages, validation, dependencies or uncommitted state");
         return;
       }
+      Palette savedScheme = palette;
+      savedScheme.categoryText = RGB(0, 0, 0);
+      savedScheme.categoryTextCustom = true;
+      savedScheme.header = RGB(12, 34, 56);
+      auto schemePath = base / L"smoke-data" / L"theme-roundtrip-test.json";
+      std::wstring schemeError;
+      if (!savePaletteScheme(savedScheme, L"自定义配色测试 中文", schemePath, schemeError)) {
+        fail("save named palette scheme"); return;
+      }
+      Settings schemeSettings = model.settings;
+      schemeSettings.theme = schemePath.wstring();
+      schemeSettings.themeColors.fill(-1);
+      auto loadedScheme = readPalette(schemeSettings);
+      auto expectedColors = savedScheme.colors(), actualColors = loadedScheme.colors();
+      bool schemeMatches = loadedScheme.categoryTextCustom;
+      for (size_t n = 0; n < expectedColors.size(); ++n)
+        schemeMatches &= *expectedColors[n] == *actualColors[n];
+      {
+        std::ifstream input(schemePath);
+        auto data = nlohmann::json::parse(input);
+        schemeMatches &= wide(data.at("displayName").get<std::string>()) == L"自定义配色测试 中文";
+      }
+      fs::remove(schemePath);
+      if (!schemeMatches) { fail("named palette scheme reload including black category text"); return; }
+      auto beforeSchemePreview = palette;
+      palette = loadedScheme;
+      bool categoryOverrideApplied = textColor(CategoryText) == RGB(0, 0, 0);
+      palette = beforeSchemePreview;
+      if (!categoryOverrideApplied) { fail("category text palette override priority"); return; }
       auto dropPath = expandPath(L"%windir%\\system32\\notepad.exe", base);
       SIZE_T bytes = sizeof(DROPFILES) + (dropPath.size() + 2) * sizeof(wchar_t);
       HGLOBAL block = GlobalAlloc(GHND, bytes);
@@ -2050,6 +2480,64 @@ struct App {
       model.erase(headingId);
       model.erase(afterHeadingId);
       refresh();
+      // Repeated paints reuse the backing bitmap and wrapped text, while hover dirties
+      // only its own cell and the status bar rather than the sidebar or the full window.
+      HDC paintProbe = GetDC(hwnd);
+      paint(paintProbe);
+      HBITMAP reusable = paintBitmap;
+      size_t wrappedCount = labelCache.size();
+      paint(paintProbe);
+      ReleaseDC(hwnd, paintProbe);
+      if (paintBitmap != reusable || labelCache.size() != wrappedCount) {
+        fail("paint buffer and text layout reuse"); return;
+      }
+      UpdateWindow(hwnd);
+      setHover(visible.front());
+      HRGN dirty = CreateRectRgn(0, 0, 0, 0);
+      GetUpdateRgn(hwnd, dirty, FALSE);
+      bool sidebarDirty = PtInRegion(dirty, sidebar() / 2, (top() + bottom()) / 2) != FALSE;
+      DeleteObject(dirty);
+      if (sidebarDirty) { fail("hover invalidates only cell and status"); return; }
+      reportError(L"保存失败测试：点击状态栏查看完整信息");
+      if (statusText() != errorStatus) { fail("errors take priority over hover names"); return; }
+      errorStatus.clear();
+      setHover(0);
+      updateHeaderTips();
+      TOOLINFOW headerTip{sizeof(headerTip)};
+      headerTip.hwnd = hwnd; headerTip.uId = 2;
+      if (!SendMessageW(tooltip, TTM_GETTOOLINFOW, 0, (LPARAM)&headerTip)) {
+        fail("caption tooltips registered"); return;
+      }
+      SetFocus(search);
+      selection = {visible.front()};
+      key(VK_ESCAPE);
+      if (GetFocus() != hwnd || !selection.empty() || !IsWindowVisible(hwnd)) {
+        fail("first Escape clears input focus and selection"); return;
+      }
+      selection = {visible.front()};
+      key(VK_ESCAPE);
+      if (!selection.empty() || !IsWindowVisible(hwnd)) {
+        fail("Escape clears selected item without hiding"); return;
+      }
+      key(VK_ESCAPE);
+      if (IsWindowVisible(hwnd)) { fail("Escape hides neutral window"); return; }
+      show();
+      SetWindowTextW(search, L"escape clear before defocus probe");
+      refresh();
+      SetFocus(search);
+      key(VK_ESCAPE);
+      if (!textOf(search).empty() || !query.empty() || GetFocus() != search || !IsWindowVisible(hwnd)) {
+        fail("first Escape clears text and preserves input focus"); return;
+      }
+      key(VK_ESCAPE);
+      if (GetFocus() != hwnd || !selection.empty() || !IsWindowVisible(hwnd)) {
+        fail("second Escape clears focus and selection without hiding"); return;
+      }
+      key(VK_ESCAPE);
+      if (IsWindowVisible(hwnd)) { fail("third Escape hides after clearing text and focus"); return; }
+      show();
+      SetWindowTextW(search, L"");
+      refresh(false);
       auto pointFor = [&](int itemId) {
         auto position = std::find(visible.begin(), visible.end(), itemId);
         RECT rect = itemRect((int)(position - visible.begin()));
@@ -2091,6 +2579,61 @@ struct App {
           catAt({px(20), headerHeight() + categoryHeights[0] + 1}) != model.categories[1].id) {
         fail("multiline category hit testing");
         return;
+      }
+      auto originalCategories = model.categories;
+      for (int n = 0; n < 30; ++n)
+        model.categories.push_back({model.nextId++, L"滚动分类测试 " + std::to_wstring(n)});
+      layout();
+      if (!categoryOverflow || IsWindowVisible(categoryScrollbar)) {
+        fail("overflowing category scrollbar stays hidden until scrolling"); return;
+      }
+      SendMessageW(hwnd, WM_VSCROLL, SB_BOTTOM, (LPARAM)categoryScrollbar);
+      SCROLLINFO categoryInfo{sizeof(categoryInfo), SIF_ALL};
+      GetScrollInfo(categoryScrollbar, SB_CTL, &categoryInfo);
+      if (!IsWindowVisible(categoryScrollbar) || catScroll <= 0 ||
+          catScroll != categoryContentHeight - (bottom() - headerHeight()) ||
+          categoryInfo.nPos != catScroll) {
+        fail("category scrollbar bottom and range"); return;
+      }
+      capture(L"smoke-category-scrollbar.png");
+      categoryScrollDeadline = 0;
+      tickCategoryScrollbar();
+      if (categoryScrollOpacity >= 100 || !IsWindowVisible(categoryScrollbar)) {
+        fail("category scrollbar fades after inactivity"); return;
+      }
+      for (int n = 0; n < 7; ++n) tickCategoryScrollbar();
+      layout();
+      if (categoryScrollOpacity || IsWindowVisible(categoryScrollbar)) {
+        fail("idle category scrollbar hides and layout does not reveal it"); return;
+      }
+      SendMessageW(hwnd, WM_VSCROLL, SB_TOP, (LPARAM)categoryScrollbar);
+      SendMessageW(hwnd, WM_VSCROLL, SB_LINEDOWN, (LPARAM)categoryScrollbar);
+      if (catScroll != px(44)) { fail("category scrollbar line scroll"); return; }
+      POINT wheelPoint{px(30), headerHeight() + px(30)};
+      ClientToScreen(hwnd, &wheelPoint);
+      SendMessageW(hwnd, WM_MOUSEWHEEL, MAKEWPARAM(0, (WORD)-WHEEL_DELTA),
+                   MAKELPARAM(wheelPoint.x, wheelPoint.y));
+      GetScrollInfo(categoryScrollbar, SB_CTL, &categoryInfo);
+      if (catScroll != px(88) || categoryInfo.nPos != catScroll) {
+        fail("category wheel synchronizes scrollbar"); return;
+      }
+      RECT thumbProbe = scrollThumb(categoryScrollbar);
+      int thumbX = (thumbProbe.left + thumbProbe.right) / 2;
+      SendMessageW(categoryScrollbar, WM_LBUTTONDOWN, MK_LBUTTON,
+                   MAKELPARAM(thumbX, (thumbProbe.top + thumbProbe.bottom) / 2));
+      SendMessageW(categoryScrollbar, WM_MOUSEMOVE, MK_LBUTTON,
+                   MAKELPARAM(thumbX, bottom() - headerHeight()));
+      SendMessageW(categoryScrollbar, WM_LBUTTONUP, 0,
+                   MAKELPARAM(thumbX, bottom() - headerHeight()));
+      SendMessageW(categoryScrollbar, WM_MOUSELEAVE, 0, 0);
+      if (catScroll != categoryContentHeight - (bottom() - headerHeight()) ||
+          categoryScrollVisual.dragging || GetCapture() == categoryScrollbar) {
+        fail("custom scrollbar thumb drags to bottom and releases capture"); return;
+      }
+      model.categories = std::move(originalCategories);
+      layout();
+      if (categoryOverflow || IsWindowVisible(categoryScrollbar) || catScroll) {
+        fail("category scrollbar hides when content fits"); return;
       }
       int firstHeight = categoryHeights[0];
       catScroll = px(20);
@@ -2385,6 +2928,9 @@ struct App {
         overflowIds.push_back(model.add(item));
       }
       refresh();
+      if (requested.contains(overflowIds.back())) {
+        fail("offscreen icons are deferred"); return;
+      }
       int scrolledId = overflowIds[40], scrolledAnchorId = overflowIds[41];
       scroll = itemRects[indexIn(scrolledId)].top;
       layout();
@@ -2401,6 +2947,23 @@ struct App {
           !selection.contains(scrolledId) || indexIn(scrolledId) != indexIn(scrolledAnchorId) + 1) {
         fail("scrolled drag reorder preserves viewport, scrollbar and selection");
         return;
+      }
+      int originalCategory = category, originalFolder = folder;
+      auto retainedSelection = selection;
+      category = model.categories[1].id;
+      folder = 0;
+      refresh(false);
+      category = originalCategory; folder = originalFolder;
+      refresh(false);
+      if (scroll != retainedScroll || selection != retainedSelection) {
+        fail("category navigation restores scroll and selection"); return;
+      }
+      SetWindowTextW(search, L"no matching navigation probe");
+      refresh();
+      SetWindowTextW(search, L"");
+      refresh(false);
+      if (scroll != retainedScroll || selection != retainedSelection) {
+        fail("clearing search restores browsing position"); return;
       }
       std::set<int> overflowSet(overflowIds.begin(), overflowIds.end());
       std::erase_if(model.items, [&](const Item &item) { return overflowSet.contains(item.id); });
@@ -2515,6 +3078,9 @@ struct App {
              "testing; region fonts; large editor; tooltips; grouped search; right edge resize; drag "
              "ghost/fade/drop highlight; settings pages/validation/dependencies; context menus; "
              "hide/restore; screenshots. "
+             "Reusable paint buffer; dirty region painting; cached labels; viewport icon priority; "
+             "browse position restoration; error priority; caption tooltips; settings dirty state and font preview. "
+             "Escape clears text then focus before hiding; category overflow scrollbar and wheel synchronization. "
              "Physical keyboard verification is separate.\n";
     }
   }
@@ -2522,11 +3088,103 @@ struct App {
 
 LRESULT CALLBACK ScrollbarProc(HWND w, UINT m, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR ref) {
   auto a = (App *)ref;
+  auto &visual = a->scrollVisual(w);
+  auto paint = [&](HDC dc) {
+    RECT rect{};
+    GetClientRect(w, &rect);
+    COLORREF background = w == a->categoryScrollbar ? a->palette.sidebar : a->palette.body;
+    fillSolid(dc, rect, background);
+    RECT thumb = a->scrollThumb(w);
+    int strength = visual.dragging ? 65 : visual.hovered ? 52 : 36;
+    if (w == a->categoryScrollbar) strength = strength * a->categoryScrollOpacity / 100;
+    auto brush = CreateSolidBrush(mixColor(a->palette.text, background, strength));
+    auto oldBrush = SelectObject(dc, brush);
+    auto oldPen = SelectObject(dc, GetStockObject(NULL_PEN));
+    RoundRect(dc, thumb.left, thumb.top, thumb.right, thumb.bottom,
+              thumb.right - thumb.left, thumb.right - thumb.left);
+    SelectObject(dc, oldPen);
+    SelectObject(dc, oldBrush);
+    DeleteObject(brush);
+  };
+  if (m == WM_ERASEBKGND) return 1;
+  if (m == WM_PAINT) {
+    PAINTSTRUCT ps{};
+    HDC dc = BeginPaint(w, &ps);
+    paint(dc);
+    EndPaint(w, &ps);
+    return 0;
+  }
+  if (m == WM_PRINTCLIENT || m == WM_PRINT) { paint((HDC)wp); return 0; }
+  if (m == WM_MOUSEWHEEL) return SendMessageW(a->hwnd, m, wp, lp);
+  if (m == WM_LBUTTONDOWN || m == WM_LBUTTONDBLCLK) {
+    SetFocus(w);
+    RECT thumb = a->scrollThumb(w);
+    POINT point{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+    SCROLLINFO info{sizeof(info), SIF_ALL};
+    GetScrollInfo(w, SB_CTL, &info);
+    if (PtInRect(&thumb, point)) {
+      visual.dragging = true;
+      visual.grabOffset = point.y - thumb.top;
+      SetCapture(w);
+    } else
+      a->scrollBarTo(w, info.nPos + (point.y < thumb.top ? -(int)info.nPage : (int)info.nPage));
+    if (w == a->categoryScrollbar) a->revealCategoryScrollbar();
+    InvalidateRect(w, nullptr, FALSE);
+    return 0;
+  }
+  if (m == WM_MOUSEMOVE) {
+    if (!visual.hovered) {
+      visual.hovered = true;
+      TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE, w, 0};
+      TrackMouseEvent(&track);
+      InvalidateRect(w, nullptr, FALSE);
+    }
+    if (visual.dragging) {
+      RECT rect{}, thumb = a->scrollThumb(w);
+      GetClientRect(w, &rect);
+      SCROLLINFO info{sizeof(info), SIF_ALL};
+      GetScrollInfo(w, SB_CTL, &info);
+      int travel = std::max(0L, rect.bottom - a->px(8) - (thumb.bottom - thumb.top));
+      int offset = std::clamp(GET_Y_LPARAM(lp) - visual.grabOffset - a->px(4), 0, travel);
+      int range = std::max(0, info.nMax - (int)info.nPage + 1 - info.nMin);
+      a->scrollBarTo(w, info.nMin + (travel ? MulDiv(offset, range, travel) : 0));
+    }
+    return 0;
+  }
+  if (m == WM_LBUTTONUP || m == WM_CAPTURECHANGED || m == WM_CANCELMODE) {
+    visual.dragging = false;
+    if (GetCapture() == w) ReleaseCapture();
+    if (w == a->categoryScrollbar && a->categoryOverflow) a->revealCategoryScrollbar();
+    InvalidateRect(w, nullptr, FALSE);
+    return 0;
+  }
+  if (m == WM_MOUSELEAVE) {
+    visual.hovered = false;
+    InvalidateRect(w, nullptr, FALSE);
+    return 0;
+  }
+  if (m == WM_KEYDOWN) {
+    if (wp == VK_ESCAPE) { if (!(lp & (1LL << 30))) a->key(wp); return 0; }
+    SCROLLINFO info{sizeof(info), SIF_ALL};
+    GetScrollInfo(w, SB_CTL, &info);
+    int next = info.nPos;
+    switch (wp) {
+    case VK_UP: next -= a->px(30); break;
+    case VK_DOWN: next += a->px(30); break;
+    case VK_PRIOR: next -= (int)info.nPage; break;
+    case VK_NEXT: next += (int)info.nPage; break;
+    case VK_HOME: next = info.nMin; break;
+    case VK_END: next = info.nMax; break;
+    default: return DefSubclassProc(w, m, wp, lp);
+    }
+    a->scrollBarTo(w, next);
+    return 0;
+  }
   // 贴边绘制，缩放命中仍由主窗口处理。
   if (m == WM_NCHITTEST && !IsZoomed(a->hwnd) && !a->model.settings.lockSize) {
     POINT p{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
     ScreenToClient(a->hwnd, &p);
-    if (p.x > a->width - a->resizeEdge())
+    if (a->onDivider(p) || p.x > a->width - a->resizeEdge())
       return HTTRANSPARENT;
   }
   return DefSubclassProc(w, m, wp, lp);
@@ -2573,6 +3231,9 @@ LRESULT CALLBACK MainProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
     a->scrollbar = CreateWindowW(L"SCROLLBAR", nullptr, WS_CHILD | SBS_VERT, 0, 0, 12, 100, w,
                                  (HMENU)101, GetModuleHandleW(nullptr), nullptr);
     SetWindowSubclass(a->scrollbar, ScrollbarProc, 1, (DWORD_PTR)a);
+    a->categoryScrollbar = CreateWindowW(L"SCROLLBAR", nullptr, WS_CHILD | SBS_VERT,
+        0, 0, 12, 100, w, (HMENU)102, GetModuleHandleW(nullptr), nullptr);
+    SetWindowSubclass(a->categoryScrollbar, ScrollbarProc, 1, (DWORD_PTR)a);
     SendMessageW(a->search, EM_SETCUEBANNER, TRUE, (LPARAM)L"直接输入搜索…");
     SendMessageW(a->search, WM_SETFONT, (WPARAM)a->regionFonts[SearchText], TRUE);
     a->applySearchMetrics();
@@ -2731,12 +3392,15 @@ LRESULT CALLBACK MainProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
     return 1;
   case WM_CTLCOLOREDIT: {
     HDC dc = (HDC)wp;
-    SetTextColor(dc, a->textColor(SearchText));
+    SetTextColor(dc, a->searchForeground());
     COLORREF background = a->searchBackground();
     SetBkColor(dc, background);
-    static HBRUSH focused = CreateSolidBrush(RGB(211, 211, 211));
-    static HBRUSH unfocused = CreateSolidBrush(RGB(231, 231, 231));
-    return (LRESULT)(background == RGB(231, 231, 231) ? unfocused : focused);
+    if (!a->searchBrush || a->searchBrushColor != background) {
+      if (a->searchBrush) DeleteObject(a->searchBrush);
+      a->searchBrush = CreateSolidBrush(background);
+      a->searchBrushColor = background;
+    }
+    return (LRESULT)a->searchBrush;
   }
   case WM_COMMAND:
     if (LOWORD(wp) == 100 && (HIWORD(wp) == EN_SETFOCUS || HIWORD(wp) == EN_KILLFOCUS)) {
@@ -2749,6 +3413,14 @@ LRESULT CALLBACK MainProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
     }
     break;
   case WM_TIMER:
+    if (wp == 5) {
+      a->tickCategoryScrollbar();
+      return 0;
+    }
+    if (wp == 4) {
+      a->flushSave();
+      return 0;
+    }
     if (wp == 98) {
       KillTimer(w, 98);
       DestroyWindow(w);
@@ -2783,11 +3455,16 @@ LRESULT CALLBACK MainProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
     a->activeHotkey = r->activeKey;
     a->activeModifiers = r->activeModifiers;
     if (r->ok) {
+      if (a->errorStatus == a->hotkeyError) a->errorStatus.clear();
+      a->hotkeyError.clear();
       a->hotkeyNoticeShown = false;
       a->status = a->wakeHint() + L" · 本地保存 · 右键管理项目";
-    } else
+    } else {
       a->status = L"快捷键注册失败（" + std::to_wstring(r->error) +
                   L"）：可能被占用，请在设置 → 常规中改键；将自动重试。当前：" + a->wakeHint();
+      a->hotkeyError = a->status;
+      a->reportError(a->hotkeyError);
+    }
     if (!r->ok && !a->hotkeyNoticeShown && !a->smoke && a->trayAdded) {
       NOTIFYICONDATAW notice{sizeof(notice)};
       notice.hWnd = w;
@@ -2810,7 +3487,7 @@ LRESULT CALLBACK MainProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
       if (r->bitmap)
         a->background.reset(Gdiplus::Bitmap::FromHBITMAP(r->bitmap, nullptr));
       else
-        a->status = L"背景图片加载失败";
+        a->reportError(L"背景图片加载失败");
     }
     if (r->bitmap)
       DeleteObject(r->bitmap);
@@ -2830,13 +3507,12 @@ LRESULT CALLBACK MainProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
       if (item && item->target == r->target && item->icon == r->source)
         a->requested.erase(r->id);
     }
-    InvalidateRect(w, nullptr, FALSE);
+    a->invalidateItem(r->id);
     return 0;
   }
   case WM_SAVE_RESULT: {
     std::unique_ptr<std::wstring> e((std::wstring *)lp);
-    a->status = *e;
-    InvalidateRect(w, nullptr, FALSE);
+    a->reportError(*e);
     return 0;
   }
   case WM_TRAY:
@@ -2868,6 +3544,12 @@ LRESULT CALLBACK MainProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
     return 0;
   case WM_LBUTTONDOWN: {
     POINT p{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+    if (p.y >= a->bottom() && !a->errorStatus.empty()) {
+      MessageBoxW(w, a->errorStatus.c_str(), L"状态详情", MB_OK | MB_ICONWARNING);
+      a->errorStatus.clear();
+      a->invalidateStatus();
+      return 0;
+    }
     if (a->onDivider(p)) {
       a->resizingSidebar = true;
       a->downId = a->downCat = 0;
@@ -2932,13 +3614,15 @@ LRESULT CALLBACK MainProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
       SetCursor(LoadCursorW(nullptr, IDC_SIZEALL));
       return 0;
     }
+    int button = p.y < a->captionHeight() && p.x >= a->width - a->px(115)
+                     ? (p.x >= a->width - a->px(58) ? 2 : 1) : 0;
+    a->setCaptionHover(button);
     int h = a->itemAt(p);
     if (h != a->hoverId) {
       a->setHover(h);
       a->updateTooltip(h);
       MSG relay{w, WM_MOUSEMOVE, wp, lp};
       SendMessageW(a->tooltip, TTM_RELAYEVENT, 0, (LPARAM)&relay);
-      InvalidateRect(w, nullptr, FALSE);
     }
     if ((wp & MK_LBUTTON) && GetCapture() == w && (a->downId || a->downCat) &&
         !a->model.settings.lockLayout &&
@@ -2956,9 +3640,9 @@ LRESULT CALLBACK MainProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
   }
   case WM_MOUSELEAVE:
     a->trackingLeave = false;
+    a->setCaptionHover(0);
     a->setHover(0);
     a->updateTooltip(0);
-    InvalidateRect(w, nullptr, FALSE);
     return 0;
   case WM_LBUTTONUP: {
     POINT p{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
@@ -3011,7 +3695,7 @@ LRESULT CALLBACK MainProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
       a->category = cat;
       a->folder = 0;
       SetWindowTextW(a->search, L"");
-      a->refresh();
+      a->refresh(false);
     } else if (id && id == a->downId && !a->model.settings.doubleClick && !(wp & MK_CONTROL))
       a->run(id);
     a->downId = a->downCat = 0;
@@ -3057,9 +3741,8 @@ LRESULT CALLBACK MainProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
     POINT p{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
     ScreenToClient(w, &p);
     if (p.x < a->sidebar()) {
-      int max = std::max(0, a->categoryContentHeight - (a->bottom() - a->headerHeight()));
-      a->catScroll =
-          std::clamp(a->catScroll - GET_WHEEL_DELTA_WPARAM(wp) / WHEEL_DELTA * a->px(44), 0, max);
+      a->setCategoryScroll(a->catScroll - GET_WHEEL_DELTA_WPARAM(wp) / WHEEL_DELTA * a->px(44), true);
+      return 0;
     } else {
       a->scroll -= GET_WHEEL_DELTA_WPARAM(wp) / WHEEL_DELTA * a->px(65);
       a->layout();
@@ -3068,6 +3751,22 @@ LRESULT CALLBACK MainProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
     return 0;
   }
   case WM_VSCROLL: {
+    if ((HWND)lp == a->categoryScrollbar) {
+      SCROLLINFO info{sizeof(info), SIF_ALL};
+      GetScrollInfo(a->categoryScrollbar, SB_CTL, &info);
+      int next = a->catScroll;
+      switch (LOWORD(wp)) {
+      case SB_LINEUP: next -= a->px(44); break;
+      case SB_LINEDOWN: next += a->px(44); break;
+      case SB_PAGEUP: next -= (int)info.nPage; break;
+      case SB_PAGEDOWN: next += (int)info.nPage; break;
+      case SB_THUMBTRACK: case SB_THUMBPOSITION: next = info.nTrackPos; break;
+      case SB_TOP: next = 0; break;
+      case SB_BOTTOM: next = info.nMax; break;
+      }
+      a->setCategoryScroll(next, true);
+      return 0;
+    }
     SCROLLINFO si{sizeof(si), SIF_ALL};
     GetScrollInfo(a->scrollbar, SB_CTL, &si);
     switch (LOWORD(wp)) {
@@ -3097,6 +3796,7 @@ LRESULT CALLBACK MainProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
   case WM_QUERYENDSESSION:
     a->rememberPosition();
     a->save();
+    a->flushSave();
     return TRUE;
   case WM_ENDSESSION:
     if (wp)
@@ -3115,6 +3815,9 @@ LRESULT CALLBACK MainProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
     }
     a->rememberPosition();
     a->save();
+    a->flushSave();
+    a->releasePaintBuffer();
+    if (a->searchBrush) { DeleteObject(a->searchBrush); a->searchBrush = nullptr; }
     KillTimer(w, 1);
     KillTimer(w, 2);
     a->hotkey.reset();
@@ -3200,8 +3903,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int) {
     a.index.loadPinyin(a.base / L"pinyin.tsv");
   } catch (...) {
     MessageBoxW(nullptr,
-                L"无法读取启动器数据及其备份。为防止覆盖，程序已停止。\n请检查 "
-                L"data\\launcher.json 和 .bak 文件。",
+                L"无法读取启动器数据。为防止覆盖，程序已停止。\n请检查 "
+                L"data\\launcher.json；如有手动备份，请手动恢复。",
                 L"数据读取失败", MB_OK | MB_ICONERROR);
     CloseHandle(singleton);
     CoUninitialize();
@@ -3240,6 +3943,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int) {
     ShowWindow(w, SW_SHOW);
   MSG msg{};
   while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+    if (msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE && !a.modal && !a.composing &&
+        (msg.hwnd == w || IsChild(w, msg.hwnd))) {
+      if (!(msg.lParam & (1LL << 30))) a.key(VK_ESCAPE);
+      continue;
+    }
     // Tab / Shift+Tab 在搜索结果之间移动。必须早于 TranslateMessage 拦截：
     // 否则编辑框会收到 WM_CHAR(9) 而插入制表符或发出提示音。
     if (msg.message == WM_KEYDOWN && msg.wParam == VK_TAB && !a.modal &&

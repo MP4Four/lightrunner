@@ -41,6 +41,8 @@ struct TextStyle {
   int points = 14, color = -1, weight = FW_NORMAL;
   bool italic = false, underline = false, strikeout = false;
 };
+enum ThemeColor { ThemeHeader, ThemeSidebar, ThemeBody, ThemeText, ThemeSelected, ThemeHover,
+                  ThemeSearchFocused, ThemeSearchIdle, ThemeCategoryText, ThemeColorCount };
 struct Settings {
   int hotkey = VK_SPACE, modifiers = MOD_CONTROL, view = 0, iconSize = 32, lines = 2;
   int sidebarWidth = 164, searchDelay = 150;
@@ -52,6 +54,7 @@ struct Settings {
   bool hideAfter = true, hideBlur = false, doubleClick = false, topmost = false,
        startHidden = false, lockLayout = false, relative = false, fullscreenDnd = true;
   std::wstring theme, background;
+  std::array<int, ThemeColorCount> themeColors{-1, -1, -1, -1, -1, -1, -1, -1, -1};
   std::wstring terminalPath, terminalShell;
   std::wstring terminalFormat = L"-w 0 new-tab %SHELL% %SHELL_ARGS%";
   int backgroundOpacity = 24;
@@ -61,6 +64,10 @@ struct Model {
   std::vector<Item> items;
   Settings settings;
   int nextId = 2;
+  // Store positions rather than pointers: vector reallocations cannot invalidate the index.
+  mutable std::unordered_map<int, size_t> itemIndex;
+  mutable size_t indexedSize = size_t(-1);
+  void rebuildItemIndex() const;
   Item *find(int id);
   const Item *find(int id) const;
   bool descendant(int id, int ancestor) const;

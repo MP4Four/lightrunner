@@ -70,17 +70,27 @@ std::wstring expandPath(std::wstring s, const std::filesystem::path &base) {
   }
   return s;
 }
+void Model::rebuildItemIndex() const {
+  itemIndex.clear();
+  itemIndex.reserve(items.size());
+  for (size_t n = 0; n < items.size(); ++n)
+    itemIndex.emplace(items[n].id, n);
+  indexedSize = items.size();
+}
 Item *Model::find(int id) {
-  for (auto &i : items)
-    if (i.id == id)
-      return &i;
-  return nullptr;
+  return const_cast<Item *>(static_cast<const Model &>(*this).find(id));
 }
 const Item *Model::find(int id) const {
-  for (auto &i : items)
-    if (i.id == id)
-      return &i;
-  return nullptr;
+  if (indexedSize != items.size())
+    rebuildItemIndex();
+  auto found = itemIndex.find(id);
+  if (found != itemIndex.end() && found->second < items.size() && items[found->second].id == id)
+    return &items[found->second];
+  // Public item storage also permits reordering/replacement without changing its size.
+  // Validate the position before use and repair the shared index on such mutations.
+  rebuildItemIndex();
+  found = itemIndex.find(id);
+  return found == itemIndex.end() ? nullptr : &items[found->second];
 }
 bool Model::descendant(int id, int ancestor) const {
   std::set<int> seen;
@@ -210,6 +220,7 @@ std::string serialize(const Model &m) {
                    {"theme", utf8(s.theme)},
                    {"background", utf8(s.background)},
                    {"backgroundOpacity", s.backgroundOpacity}};
+  j["settings"]["themeColors"] = s.themeColors;
   j["settings"]["textStyles"] = json::array();
   for (auto &style : s.textStyles)
     j["settings"]["textStyles"].push_back({{"face", utf8(style.face)},
@@ -306,6 +317,15 @@ Model deserialize(const std::string &text) {
   t.terminalShell = wide(s.value("terminalShell", std::string()));
   t.terminalFormat = wide(s.value("terminalFormat", utf8(t.terminalFormat)));
   t.theme = wide(s.value("theme", std::string()));
+  if (s.contains("themeColors")) {
+    const auto &colors = s["themeColors"];
+    if (!colors.is_array()) throw std::runtime_error("Invalid theme colors");
+    for (size_t n = 0; n < t.themeColors.size() && n < colors.size(); ++n) {
+      auto color = colors[n].get<int>();
+      if (color < -1 || color > 0xffffff) throw std::runtime_error("Invalid theme color");
+      t.themeColors[n] = color;
+    }
+  }
   t.background = wide(s.value("background", std::string()));
   if (s.contains("textStyles")) {
     auto &styles = s["textStyles"];
@@ -345,8 +365,6 @@ Model deserialize(const std::string &text) {
 bool atomicSave(const std::filesystem::path &path, const std::string &text, std::wstring &error) {
   auto tmp = path;
   tmp += L".tmp";
-  auto bak = path;
-  bak += L".bak";
   HANDLE f = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
                          FILE_ATTRIBUTE_NORMAL, nullptr);
   if (f == INVALID_HANDLE_VALUE) {
@@ -363,7 +381,7 @@ bool atomicSave(const std::filesystem::path &path, const std::string &text, std:
     return false;
   }
   if (GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES) {
-    ok = ReplaceFileW(path.c_str(), tmp.c_str(), bak.c_str(), 0, nullptr, nullptr) != FALSE;
+    ok = ReplaceFileW(path.c_str(), tmp.c_str(), nullptr, 0, nullptr, nullptr) != FALSE;
   } else
     ok = MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_WRITE_THROUGH) != FALSE;
   if (!ok) {
@@ -374,10 +392,7 @@ bool atomicSave(const std::filesystem::path &path, const std::string &text, std:
 }
 Model load(const std::filesystem::path &path, std::wstring &warning) {
   warning.clear();
-  auto bak = path;
-  bak += L".bak";
-  const bool mainExists = std::filesystem::exists(path);
-  if (!mainExists && !std::filesystem::exists(bak))
+  if (!std::filesystem::exists(path))
     return {};
   auto read = [](auto &p) {
     std::ifstream f(p, std::ios::binary);
@@ -388,20 +403,7 @@ Model load(const std::filesystem::path &path, std::wstring &warning) {
   try {
     return read(path);
   } catch (...) {
-    try {
-      auto m = read(bak);
-      if (mainExists) {
-        auto corrupt = path;
-        corrupt += L".corrupt-" + std::to_wstring(GetTickCount64());
-        std::filesystem::rename(path, corrupt);
-        warning = L"主数据损坏，已读取上一份备份。损坏文件已保留。";
-      } else {
-        warning = L"主数据缺失，已读取上一份备份。";
-      }
-      return m;
-    } catch (...) {
-      throw std::runtime_error("Main data and backup cannot be read; refusing to overwrite");
-    }
+    throw std::runtime_error("Main data cannot be read; refusing to overwrite");
   }
 }
 void SearchIndex::loadPinyin(const std::filesystem::path &path) {

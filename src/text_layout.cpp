@@ -1,7 +1,22 @@
 #include "text_layout.hpp"
 #include <algorithm>
 #include <cwctype>
+#include <cmath>
 namespace ll {
+COLORREF readableTextColor(COLORREF preferred, COLORREF background) {
+  auto luminance = [](COLORREF color) {
+    auto channel = [](int value) {
+      double c = value / 255.0;
+      return c <= 0.04045 ? c / 12.92 : std::pow((c + 0.055) / 1.055, 2.4);
+    };
+    return 0.2126 * channel(GetRValue(color)) + 0.7152 * channel(GetGValue(color)) +
+           0.0722 * channel(GetBValue(color));
+  };
+  double a = luminance(preferred), b = luminance(background);
+  if ((std::max(a, b) + 0.05) / (std::min(a, b) + 0.05) >= 4.5)
+    return preferred;
+  return b > 0.179 ? RGB(0, 0, 0) : RGB(255, 255, 255);
+}
 int textLineHeight(HDC dc) {
   TEXTMETRICW metric{};
   GetTextMetricsW(dc, &metric);

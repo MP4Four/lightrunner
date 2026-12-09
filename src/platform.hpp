@@ -7,6 +7,7 @@
 #include <memory>
 #include <mutex>
 #include <queue>
+#include <deque>
 #include <set>
 #include <thread>
 namespace ll {
@@ -31,14 +32,16 @@ struct IconWorker {
   struct State {
     std::mutex mutex;
     std::condition_variable cv;
-    std::queue<Item> tasks;
+    std::deque<Item> tasks;
     bool alive = true;
+    std::optional<Item> active;
     HWND hwnd;
     std::filesystem::path base;
   };
   std::shared_ptr<State> state;
   explicit IconWorker(HWND hwnd, const std::filesystem::path &base);
   void request(const Item &item);
+  void prioritize(const std::vector<Item> &items);
   ~IconWorker();
 };
 class Saver {
@@ -46,7 +49,9 @@ class Saver {
   std::condition_variable cv;
   std::thread thread;
   bool stopping = false, pending = false;
-  std::string text;
+  std::string text, lastSaved;
+  bool hasSaved = false;
+  size_t revision = 0;
   HWND hwnd;
   std::filesystem::path path;
 

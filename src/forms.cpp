@@ -1,8 +1,10 @@
 #include "forms.hpp"
 #include "platform.hpp"
+#include "text_layout.hpp"
 #include <algorithm>
 #include <commctrl.h>
 #include <commdlg.h>
+#include <ColorDlg.h>
 #include <gdiplus.h>
 #include <windowsx.h>
 
@@ -15,10 +17,19 @@ struct Form {
   const std::vector<std::wstring> &pages;
   bool stacked, test, done = false, ok = false;
   int dpi, page, offset = 0, viewport = 0;
+  int baseViewport = 0, bodyTop = 0, bodyLeft = 0, bodyWidth = 0, scrollbarX = 0;
+  std::vector<int> previewReserves;
   HFONT font = nullptr, heading = nullptr, hintFont = nullptr;
   HWND body = nullptr, nav = nullptr, navTitle = nullptr, scrollbar = nullptr, title = nullptr, error = nullptr;
   std::vector<std::vector<HWND>> controls;
   std::vector<int> heights;
+  HWND subtitle = nullptr;
+  std::function<void(std::vector<Field> &, int)> onChange;
+  bool ready = false, dirty = false;
+  std::vector<std::wstring> initialValues;
+  std::vector<ll::TextStyle> initialStyles;
+  std::vector<HWND> previews;
+  std::vector<HFONT> previewFonts;
   int px(int n) const { return MulDiv(n, dpi, 96); }
 };
 void fill(HDC dc, RECT rect, COLORREF color) {
@@ -38,6 +49,10 @@ void selectPage(Form &f, int page) {
     return;
   scrollTo(f, 0);
   f.page = page;
+  int reserved = f.previewReserves.empty() ? 0 : f.previewReserves[page];
+  f.viewport = f.baseViewport - reserved;
+  MoveWindow(f.body, f.bodyLeft, f.bodyTop + reserved, f.bodyWidth, f.viewport, TRUE);
+  MoveWindow(f.scrollbar, f.scrollbarX, f.bodyTop + reserved, f.px(17), f.viewport, TRUE);
   for (size_t n = 0; n < f.controls.size(); ++n)
     for (auto control : f.controls[n])
       ShowWindow(control, n == (size_t)page ? SW_SHOW : SW_HIDE);
@@ -62,6 +77,172 @@ void updateDependencies(Form &f) {
       EnableWindow(GetDlgItem(f.body, (int)(500 + n)), enabled);
   }
 }
+std::wstring fieldValue(const Field &field) {
+  if (field.type == 1)
+    return SendMessageW(field.control, BM_GETCHECK, 0, 0) == BST_CHECKED ? L"1" : L"0";
+  if (field.type == 2)
+    return std::to_wstring(SendMessageW(field.control, CB_GETCURSEL, 0, 0));
+  return field.type >= 4 ? field.value : textOf(field.control);
+}
+bool sameStyle(const ll::TextStyle &a, const ll::TextStyle &b) {
+  return a.face == b.face && a.points == b.points && a.color == b.color && a.weight == b.weight &&
+         a.italic == b.italic && a.underline == b.underline && a.strikeout == b.strikeout;
+}
+void updateDirty(Form &f) {
+  if (!f.ready || f.pages.empty()) return;
+  f.dirty = false;
+  for (size_t n = 0; n < f.fields.size(); ++n)
+    if (fieldValue(f.fields[n]) != f.initialValues[n] ||
+        (f.fields[n].type == 4 && !sameStyle(f.fields[n].style, f.initialStyles[n]))) {
+      f.dirty = true;
+      break;
+    }
+  auto save = GetDlgItem(GetParent(f.body), IDOK);
+  EnableWindow(save, f.dirty);
+  InvalidateRect(save, nullptr, TRUE);
+  SetWindowTextW(f.subtitle, f.dirty ? L"有未保存的修改 · 配色已预览，保存后保留" : L"按需调整 · 配色修改即时预览");
+}
+void notifyChange(Form &f, int index) {
+  if (!f.ready) return;
+  if (f.onChange) f.onChange(f.fields, index);
+  updateDirty(f);
+  for (size_t n = 0; n < f.fields.size(); ++n) {
+    const auto &field = f.fields[n];
+    if (field.type == 5 || field.type == 6)
+      InvalidateRect(field.control, nullptr, TRUE);
+    if (field.type == 4 && n < f.previews.size() && f.previews[n])
+      InvalidateRect(f.previews[n], nullptr, TRUE);
+  }
+}
+struct LiveColorPicker {
+  Form &form;
+  int index;
+  HWND owner;
+  bool test = false, accept = false, verified = false;
+  int ticks = 0;
+  bool syncing = false, blackVerified = false;
+};
+constexpr wchar_t ColorPickerProperty[] = L"LightLauncher.LiveColorPicker";
+constexpr UINT_PTR ColorPreviewTimer = 0x4c43;
+void previewPickerColor(HWND dialog, LiveColorPicker &picker) {
+  int channels[3]{};
+  const int controls[] = {COLOR_RED, COLOR_GREEN, COLOR_BLUE};
+  for (int n = 0; n < 3; ++n) {
+    BOOL valid = FALSE;
+    channels[n] = GetDlgItemInt(dialog, controls[n], &valid, FALSE);
+    // Incomplete numeric edits are left alone until all three channels are valid.
+    if (!valid || channels[n] < 0 || channels[n] > 255) return;
+  }
+  auto &field = picker.form.fields[picker.index];
+  auto value = std::to_wstring(RGB(channels[0], channels[1], channels[2]));
+  if (field.value == value) return;
+  field.value = std::move(value);
+  notifyChange(picker.form, picker.index);
+  RedrawWindow(picker.owner, nullptr, nullptr, RDW_UPDATENOW | RDW_ALLCHILDREN);
+}
+void liftBlackForHueEdit(HWND dialog) {
+  BOOL valid = FALSE;
+  UINT lightness = GetDlgItemInt(dialog, COLOR_LUM, &valid, FALSE);
+  // Hue/saturation cannot change black while lightness is zero. Keep selecting pure
+  // black intact, but give an intentional hue/saturation edit a visible starting point.
+  if (valid && lightness == 0) SetDlgItemInt(dialog, COLOR_LUM, 120, FALSE);
+}
+LRESULT CALLBACK ColorValueProc(HWND w, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR ref) {
+  auto &picker = *(LiveColorPicker *)ref;
+  HWND dialog = GetParent(w);
+  int id = GetDlgCtrlID(w);
+  if ((id == COLOR_HUE || id == COLOR_SAT) &&
+      (msg == WM_CHAR || msg == WM_PASTE || msg == WM_KEYDOWN && (wp == VK_UP || wp == VK_DOWN)))
+    liftBlackForHueEdit(dialog);
+  auto result = DefSubclassProc(w, msg, wp, lp);
+  if (!picker.syncing && (msg == WM_SETTEXT || msg == WM_CHAR || msg == WM_PASTE)) {
+    picker.syncing = true;
+    previewPickerColor(dialog, picker);
+    picker.syncing = false;
+  }
+  return result;
+}
+UINT_PTR CALLBACK LiveColorHook(HWND dialog, UINT msg, WPARAM wp, LPARAM lp) {
+  if (msg == WM_INITDIALOG) {
+    auto choose = (CHOOSECOLORW *)lp;
+    SetPropW(dialog, ColorPickerProperty, (HANDLE)choose->lCustData);
+    for (int id : {COLOR_RED, COLOR_GREEN, COLOR_BLUE, COLOR_HUE, COLOR_SAT, COLOR_LUM})
+      if (HWND edit = GetDlgItem(dialog, id))
+        SetWindowSubclass(edit, ColorValueProc, 1, (DWORD_PTR)choose->lCustData);
+    // The common dialog updates its RGB edits for palette, hue and luminance changes.
+    // Sample after those native updates, including while the mouse is held down.
+    SetTimer(dialog, ColorPreviewTimer, 16, nullptr);
+    return 0;
+  }
+  auto picker = (LiveColorPicker *)GetPropW(dialog, ColorPickerProperty);
+  if (!picker) return 0;
+  if (msg == WM_LBUTTONDOWN || msg == WM_MOUSEMOVE && (wp & MK_LBUTTON)) {
+    RECT rainbow{};
+    HWND control = GetDlgItem(dialog, COLOR_RAINBOW);
+    if (control && GetWindowRect(control, &rainbow)) {
+      POINT point{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+      ClientToScreen(dialog, &point);
+      if (PtInRect(&rainbow, point)) liftBlackForHueEdit(dialog);
+    }
+  }
+  if (msg == WM_TIMER && wp == ColorPreviewTimer) {
+    if (picker->test && picker->ticks++ == 0) {
+      SetDlgItemInt(dialog, COLOR_RED, 0, FALSE);
+      SetDlgItemInt(dialog, COLOR_GREEN, 0, FALSE);
+      SetDlgItemInt(dialog, COLOR_BLUE, 0, FALSE);
+      previewPickerColor(dialog, *picker);
+      bool blackSelected = picker->form.fields[picker->index].value == L"0";
+      liftBlackForHueEdit(dialog);
+      SetDlgItemInt(dialog, COLOR_HUE, 80, FALSE);
+      SetDlgItemInt(dialog, COLOR_SAT, 240, FALSE);
+      previewPickerColor(dialog, *picker);
+      picker->blackVerified = blackSelected && picker->form.fields[picker->index].value != L"0";
+      SetDlgItemInt(dialog, COLOR_RED, 18, FALSE);
+      SetDlgItemInt(dialog, COLOR_GREEN, 52, FALSE);
+      SetDlgItemInt(dialog, COLOR_BLUE, 86, FALSE);
+    }
+    previewPickerColor(dialog, *picker);
+    if (picker->test) {
+      picker->verified = picker->blackVerified && picker->form.fields[picker->index].value == std::to_wstring(RGB(18, 52, 86)) &&
+                         picker->form.dirty && IsWindow(dialog);
+      PostMessageW(dialog, WM_COMMAND, picker->accept ? IDOK : IDCANCEL, 0);
+    }
+  }
+  if (msg == WM_COMMAND && LOWORD(wp) == IDOK)
+    previewPickerColor(dialog, *picker);
+  if (msg == WM_DESTROY) {
+    KillTimer(dialog, ColorPreviewTimer);
+    RemovePropW(dialog, ColorPickerProperty);
+  }
+  return 0;
+}
+bool pickColor(Form &form, int index, HWND owner, bool test = false, bool accept = false) {
+  static COLORREF custom[16]{RGB(0, 0, 0), RGB(255, 255, 255), RGB(231, 231, 231), RGB(55, 55, 55),
+      RGB(66, 133, 205), RGB(35, 100, 210), RGB(228, 237, 253), RGB(241, 241, 241),
+      RGB(220, 70, 70), RGB(235, 150, 55), RGB(235, 200, 75), RGB(70, 150, 100),
+      RGB(60, 170, 180), RGB(115, 90, 180), RGB(200, 100, 150), RGB(140, 100, 75)};
+  auto original = form.fields[index].value;
+  LiveColorPicker picker{form, index, owner, test, accept};
+  CHOOSECOLORW choose{sizeof(choose)};
+  choose.hwndOwner = owner;
+  choose.rgbResult = (COLORREF)std::stoul(original);
+  choose.lpCustColors = custom;
+  choose.Flags = CC_FULLOPEN | CC_RGBINIT | CC_ENABLEHOOK;
+  choose.lpfnHook = LiveColorHook;
+  choose.lCustData = (LPARAM)&picker;
+  bool accepted = ChooseColorW(&choose) != FALSE;
+  // The RGB preview is the active edited color; selecting/adding a custom swatch
+  // must never replace it with the swatch's older stored value on confirmation.
+  if (!accepted) form.fields[index].value = original;
+  notifyChange(form, index);
+  return !test || (picker.verified && accepted == accept);
+}
+void updatePreview(Form &f, size_t n) {
+  if (n >= f.previews.size() || !f.previews[n]) return;
+  if (f.previewFonts[n]) DeleteObject(f.previewFonts[n]);
+  f.previewFonts[n] = ll::createTextFont(f.fields[n].style, f.dpi);
+  InvalidateRect(f.previews[n], nullptr, TRUE);
+}
 void reveal(Form &f, HWND control) {
   RECT rect{};
   GetWindowRect(control, &rect);
@@ -81,7 +262,7 @@ LRESULT CALLBACK ControlProc(HWND w, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, D
 }
 LRESULT CALLBACK BodyProc(HWND w, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR) {
   if (msg == WM_COMMAND || msg == WM_MOUSEWHEEL || msg == WM_CTLCOLORSTATIC ||
-      msg == WM_CTLCOLORBTN || msg == WM_CTLCOLOREDIT)
+      msg == WM_CTLCOLORBTN || msg == WM_CTLCOLOREDIT || msg == WM_DRAWITEM)
     return SendMessageW(GetParent(w), msg, wp, lp);
   return DefSubclassProc(w, msg, wp, lp);
 }
@@ -91,7 +272,7 @@ bool collect(Form &f) {
       field.value = SendMessageW(field.control, BM_GETCHECK, 0, 0) == BST_CHECKED ? L"1" : L"0";
     else if (field.type == 2)
       field.value = std::to_wstring(SendMessageW(field.control, CB_GETCURSEL, 0, 0));
-    else if (field.type != 4)
+    else if (field.type < 4)
       field.value = textOf(field.control);
   }
   for (auto &field : f.fields) {
@@ -141,6 +322,9 @@ LRESULT CALLBACK FormProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
     int navWidth = f->pages.empty() ? 0 : px(156);
     int headerHeight = px(78), footerHeight = px(70);
     f->viewport = client.bottom - headerHeight - footerHeight;
+    f->baseViewport = f->viewport;
+    f->bodyTop = headerHeight; f->bodyLeft = navWidth;
+    f->bodyWidth = client.right - navWidth - px(18); f->scrollbarX = client.right - px(17);
     auto label = [&](HWND parent, const std::wstring &text, int x, int y, int width, int height, HFONT font) {
       HWND control = CreateWindowW(L"STATIC", text.c_str(), WS_CHILD | WS_VISIBLE | SS_NOPREFIX,
           x, y, width, height, parent, nullptr, nullptr, nullptr);
@@ -148,7 +332,7 @@ LRESULT CALLBACK FormProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
       return control;
     };
     f->title = label(w, textOf(w), navWidth + px(24), px(15), client.right - navWidth - px(48), px(28), f->heading);
-    label(w, f->pages.empty() ? L"填写后保存，取消可放弃本次修改。" : L"按需调整 · 保存后统一生效",
+    f->subtitle = label(w, f->pages.empty() ? L"填写后保存，取消可放弃本次修改。" : L"按需调整 · 保存后统一生效",
           navWidth + px(24), px(46), client.right - navWidth - px(48), px(22), f->hintFont);
     if (!f->pages.empty()) {
       f->navTitle = label(w, L"设置", px(20), px(20), px(116), px(28), f->heading);
@@ -165,8 +349,15 @@ LRESULT CALLBACK FormProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
     SetWindowSubclass(f->body, BodyProc, 1, 0);
     f->scrollbar = CreateWindowW(L"SCROLLBAR", L"", WS_CHILD | SBS_VERT,
         client.right - px(17), headerHeight, px(17), f->viewport, w, (HMENU)51, nullptr, nullptr);
+    f->previews.resize(f->fields.size());
+    f->previewFonts.resize(f->fields.size());
+    for (const auto &field : f->fields) {
+      f->initialValues.push_back(field.value);
+      f->initialStyles.push_back(field.style);
+    }
     f->controls.resize(std::max(size_t(1), f->pages.size()));
     f->heights.resize(f->controls.size(), px(10));
+    f->previewReserves.resize(f->controls.size());
     int bodyWidth = client.right - navWidth - px(18), left = px(24), right = bodyWidth - px(24);
     HDC dc = GetDC(w);
     auto oldFont = SelectObject(dc, f->hintFont);
@@ -174,15 +365,24 @@ LRESULT CALLBACK FormProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
       auto &field = f->fields[n];
       int &y = f->heights[field.page];
       auto &controls = f->controls[field.page];
+      if (field.type == 6) {
+        int previewHeight = std::min(px(150), std::max(px(70), f->baseViewport / 3));
+        field.control = CreateWindowW(L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_OWNERDRAW,
+            navWidth + left, headerHeight + px(8), right - left, previewHeight, w,
+            (HMENU)(900 + n), nullptr, nullptr);
+        controls.push_back(field.control);
+        f->previewReserves[field.page] = previewHeight + px(20);
+        continue;
+      }
       if (!field.section.empty()) {
         if (y > px(10)) y += px(12);
         controls.push_back(label(f->body, field.section, left, y, right - left, px(26), f->heading));
         y += px(38);
       }
       bool multiline = f->stacked && n > 0 && (field.type == 0 || field.type == 3);
-      int controlHeight = px(multiline ? 64 : 34);
+      int controlHeight = px(field.type == 6 ? 150 : multiline ? 64 : 34);
       int controlLeft = f->stacked ? left : left + px(134);
-      if (field.type == 1)
+      if (field.type == 1 || field.type == 6)
         controlLeft = left;
       else {
         controls.push_back(label(f->body, field.label, left, y + px(f->stacked ? 0 : 6),
@@ -201,8 +401,9 @@ LRESULT CALLBACK FormProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
         for (auto &choice : field.choices)
           SendMessageW(field.control, CB_ADDSTRING, 0, (LPARAM)choice.c_str());
         SendMessageW(field.control, CB_SETCURSEL, std::stoi(field.value), 0);
-      } else if (field.type == 4) {
-        field.control = CreateWindowW(L"BUTTON", field.value.c_str(), style,
+      } else if (field.type == 4 || field.type == 5 || field.type == 7) {
+        field.control = CreateWindowW(L"BUTTON", field.value.c_str(),
+            style | (field.type == 5 ? BS_OWNERDRAW : 0),
             controlLeft, y, controlWidth, controlHeight, f->body, (HMENU)(500 + n), nullptr, nullptr);
       } else {
         field.control = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", field.value.c_str(), style |
@@ -221,6 +422,16 @@ LRESULT CALLBACK FormProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
       SetWindowSubclass(field.control, ControlProc, 1, (DWORD_PTR)f);
       controls.push_back(field.control);
       y += controlHeight;
+      if (field.type == 4) {
+        // A dedicated sample uses the draft style; the main window changes only after Save.
+        int sampleHeight = px(52);
+        f->previews[n] = CreateWindowW(L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_OWNERDRAW,
+            controlLeft, y + px(6), controlWidth, sampleHeight, f->body,
+            (HMENU)(700 + n), nullptr, nullptr);
+        controls.push_back(f->previews[n]);
+        updatePreview(*f, n);
+        y += sampleHeight + px(12);
+      }
       if (!field.hint.empty()) {
         RECT text{0, 0, right - left, 0};
         DrawTextW(dc, field.hint.c_str(), -1, &text, DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX);
@@ -242,6 +453,8 @@ LRESULT CALLBACK FormProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
     SendMessageW(cancel, WM_SETFONT, (WPARAM)f->font, TRUE);
     selectPage(*f, f->page);
     updateDependencies(*f);
+    f->ready = true;
+    updateDirty(*f);
     return 0;
   }
   case WM_CTLCOLORSTATIC:
@@ -273,7 +486,36 @@ LRESULT CALLBACK FormProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
     HDC dc = draw->hDC;
     auto old = SelectObject(dc, f->font);
     SetBkMode(dc, TRANSPARENT);
-    if (draw->CtlID == 50 && draw->itemID != (UINT)-1) {
+    if (draw->CtlID >= 900 && draw->CtlID < 900 + f->fields.size()) {
+      auto &field = f->fields[draw->CtlID - 900];
+      if (field.paintPreview) field.paintPreview(dc, rect);
+    } else if (draw->CtlID >= 500 && draw->CtlID < 500 + f->fields.size() &&
+               f->fields[draw->CtlID - 500].type == 5) {
+      auto &field = f->fields[draw->CtlID - 500];
+      COLORREF color = (COLORREF)std::stoul(field.value);
+      fill(dc, rect, draw->itemState & ODS_SELECTED ? RGB(228, 237, 253) : Canvas);
+      RECT swatch{rect.left + px(10), rect.top + px(6), rect.left + px(48), rect.bottom - px(6)};
+      fill(dc, swatch, color);
+      FrameRect(dc, &swatch, (HBRUSH)GetStockObject(GRAY_BRUSH));
+      wchar_t text[80]{};
+      swprintf_s(text, L"#%02X%02X%02X    RGB(%u, %u, %u)",
+                 GetRValue(color), GetGValue(color), GetBValue(color),
+                 GetRValue(color), GetGValue(color), GetBValue(color));
+      rect.left += px(60);
+      SetTextColor(dc, Ink);
+      DrawTextW(dc, text, -1, &rect, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+    } else if (draw->CtlID >= 700 && draw->CtlID < 700 + f->fields.size()) {
+      size_t n = draw->CtlID - 700;
+      const auto &field = f->fields[n];
+      COLORREF background = field.previewBackground;
+      fill(dc, rect, background);
+      SelectObject(dc, f->previewFonts[n]);
+      COLORREF text = field.style.color < 0 ? field.inheritedColor : field.style.color;
+      SetTextColor(dc, field.searchPreview ? ll::readableTextColor(text, background) : text);
+      rect.left += px(10); rect.right -= px(10);
+      DrawTextW(dc, L"Aa 预览文字 · Light Launcher", -1, &rect,
+                DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+    } else if (draw->CtlID == 50 && draw->itemID != (UINT)-1) {
       fill(dc, rect, Canvas);
       InflateRect(&rect, -px(2), -px(4));
       bool selected = draw->itemState & ODS_SELECTED;
@@ -285,7 +527,8 @@ LRESULT CALLBACK FormProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
       rect.left += px(14);
       DrawTextW(dc, f->pages[draw->itemID].c_str(), -1, &rect, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
     } else if (draw->CtlID == IDOK) {
-      fill(dc, rect, draw->itemState & ODS_SELECTED ? RGB(25, 75, 166) : Accent);
+      fill(dc, rect, draw->itemState & ODS_DISABLED ? RGB(170, 183, 202) :
+                     draw->itemState & ODS_SELECTED ? RGB(25, 75, 166) : Accent);
       SetTextColor(dc, RGB(255, 255, 255));
       DrawTextW(dc, L"保存", -1, &rect, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
     }
@@ -321,9 +564,16 @@ LRESULT CALLBACK FormProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
       return 0;
     }
     if (HIWORD(wp) == BN_CLICKED) updateDependencies(*f);
+    if (id >= 100 && id < 100 + (int)f->fields.size() &&
+        (HIWORD(wp) == EN_CHANGE || HIWORD(wp) == CBN_SELCHANGE || HIWORD(wp) == BN_CLICKED))
+      notifyChange(*f, id - 100);
     if (id >= 500 && id < 500 + (int)f->fields.size()) {
       auto &field = f->fields[id - 500];
-      if (field.type == 4) {
+      if (field.type == 5) {
+        pickColor(*f, id - 500, w);
+      } else if (field.type == 7) {
+        // Actions are handled by the settings callback without editing their label.
+      } else if (field.type == 4) {
         LOGFONTW lf{};
         lf.lfHeight = -MulDiv(field.style.points, f->dpi, 72);
         lf.lfWeight = field.style.weight;
@@ -344,14 +594,17 @@ LRESULT CALLBACK FormProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
                          lf.lfUnderline != 0, lf.lfStrikeOut != 0};
           field.value = field.style.face + L" · " + std::to_wstring(field.style.points) + L" pt";
           SetWindowTextW(field.control, field.value.c_str());
+          updatePreview(*f, id - 500);
         }
       } else {
         auto path = ll::browse(w, field.imagePicker);
         if (!path.empty()) SetWindowTextW(field.control, path.c_str());
       }
+      notifyChange(*f, id - 500);
       return 0;
     }
     if (id == IDOK) {
+      if (!f->pages.empty() && !f->dirty && !f->test) return 0;
       if (collect(*f)) f->ok = f->done = true;
       return 0;
     }
@@ -388,7 +641,8 @@ std::wstring textOf(HWND w) {
   return text;
 }
 bool form(HWND owner, HFONT, const std::wstring &title, std::vector<Field> &fields,
-          bool stacked, bool test, const std::vector<std::wstring> &pages, int initialPage) {
+          bool stacked, bool test, const std::vector<std::wstring> &pages, int initialPage,
+          std::function<void(std::vector<Field> &, int)> onChange) {
   static bool registered = false;
   if (!registered) {
     WNDCLASSW cls{};
@@ -401,6 +655,7 @@ bool form(HWND owner, HFONT, const std::wstring &title, std::vector<Field> &fiel
   }
   Form f{fields, pages, stacked, test, false, false, (int)GetDpiForWindow(owner),
           std::clamp(initialPage, 0, std::max(0, (int)pages.size() - 1))};
+  f.onChange = std::move(onChange);
   auto makeFont = [&](int size, int weight) {
     return CreateFontW(-MulDiv(size, f.dpi, 72), 0, 0, 0, weight, FALSE, FALSE, FALSE,
         DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
@@ -448,6 +703,52 @@ bool form(HWND owner, HFONT, const std::wstring &title, std::vector<Field> &fiel
         SetFocus(fields.back().control);
         captureForm(w, L"smoke-edit-bottom.png");
       } else {
+        passed &= !f.dirty && !IsWindowEnabled(GetDlgItem(w, IDOK));
+        for (size_t n = 0; n < fields.size(); ++n) {
+          auto &field = fields[n];
+          if (field.type == 1) {
+            auto original = SendMessageW(field.control, BM_GETCHECK, 0, 0);
+            SendMessageW(field.control, BM_SETCHECK,
+                         original == BST_CHECKED ? BST_UNCHECKED : BST_CHECKED, 0);
+            updateDirty(f);
+            passed &= f.dirty && IsWindowEnabled(GetDlgItem(w, IDOK));
+            SendMessageW(field.control, BM_SETCHECK, original, 0);
+            updateDirty(f);
+            passed &= !f.dirty && !IsWindowEnabled(GetDlgItem(w, IDOK));
+          }
+          if (field.type == 5) {
+            auto original = field.value;
+            if (field.label == L"标题与状态栏") {
+              passed &= pickColor(f, (int)n, w, true, false);
+              passed &= field.value == original && !f.dirty;
+              passed &= pickColor(f, (int)n, w, true, true);
+              passed &= field.value == std::to_wstring(RGB(18, 52, 86)) && f.dirty;
+              field.value = original;
+              notifyChange(f, (int)n);
+            }
+            field.value = std::to_wstring(RGB(18, 52, 86));
+            notifyChange(f, (int)n);
+            passed &= f.dirty && IsWindowEnabled(GetDlgItem(w, IDOK));
+            field.value = original;
+            notifyChange(f, (int)n);
+            passed &= !f.dirty;
+          }
+          if (field.type == 4) {
+            auto original = field.style;
+            field.style.points = original.points == 24 ? 23 : original.points + 1;
+            field.style.color = RGB(10, 70, 120);
+            updatePreview(f, n);
+            updateDirty(f);
+            LOGFONTW sample{};
+            GetObjectW(f.previewFonts[n], sizeof(sample), &sample);
+            passed &= f.dirty && f.previews[n] &&
+                      sample.lfHeight == -MulDiv(field.style.points, f.dpi, 72);
+            field.style = original;
+            updatePreview(f, n);
+            updateDirty(f);
+            passed &= !f.dirty;
+          }
+        }
         for (int page = 0; page < (int)pages.size(); ++page) {
           SendMessageW(f.nav, LB_SETCURSEL, page, 0);
           SendMessageW(w, WM_COMMAND, MAKEWPARAM(50, LBN_SELCHANGE), (LPARAM)f.nav);
@@ -455,7 +756,20 @@ bool form(HWND owner, HFONT, const std::wstring &title, std::vector<Field> &fiel
           for (auto &field : fields)
             passed &= (IsWindowVisible(field.control) != FALSE) == (field.page == page);
           captureForm(w, L"smoke-settings-" + std::to_wstring(page) + L".png");
+          RECT pinnedBefore{};
+          HWND pinned = nullptr;
+          for (const auto &field : fields)
+            if (field.page == page && field.type == 6) {
+              pinned = field.control;
+              GetWindowRect(pinned, &pinnedBefore);
+            }
           scrollTo(f, f.heights[page]);
+          if (pinned) {
+            RECT pinnedAfter{};
+            GetWindowRect(pinned, &pinnedAfter);
+            passed &= EqualRect(&pinnedBefore, &pinnedAfter) != FALSE;
+            captureForm(w, L"smoke-settings-colors-bottom.png");
+          }
           GetWindowRect(GetDlgItem(w, IDOK), &after);
           passed &= EqualRect(&footer, &after) != FALSE;
         }
@@ -524,6 +838,8 @@ bool form(HWND owner, HFONT, const std::wstring &title, std::vector<Field> &fiel
   }
   EnableWindow(owner, TRUE);
   SetForegroundWindow(owner);
+  for (auto previewFont : f.previewFonts)
+    if (previewFont) DeleteObject(previewFont);
   DeleteObject(f.font);
   DeleteObject(f.heading);
   DeleteObject(f.hintFont);

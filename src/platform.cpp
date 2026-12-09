@@ -180,7 +180,8 @@ IconWorker::IconWorker(HWND hwnd, const std::filesystem::path &base)
         if (!s->alive)
           break;
         i = std::move(s->tasks.front());
-        s->tasks.pop();
+        s->tasks.pop_front();
+        s->active = i;
       }
       HICON icon = nullptr;
       auto path = expandPath(i.icon.empty() ? i.target : i.icon, s->base);
@@ -194,6 +195,7 @@ IconWorker::IconWorker(HWND hwnd, const std::filesystem::path &base)
             image.GetHBITMAP(Gdiplus::Color(255, 255, 255), &bitmap);
         }
         std::lock_guard lock(s->mutex);
+        s->active.reset();
         if (s->alive) {
           auto r = new BackgroundResult{i.id, bitmap};
           if (PostMessageW(s->hwnd, WM_BACKGROUND_READY, 0, (LPARAM)r))
@@ -208,6 +210,7 @@ IconWorker::IconWorker(HWND hwnd, const std::filesystem::path &base)
       icon = loadItemIcon(i, s->base);
       {
         std::lock_guard lock(s->mutex);
+        s->active.reset();
         if (s->alive) {
           auto r = new IconResult{i.id, icon, i.target, i.icon};
           if (PostMessageW(s->hwnd, WM_ICON_READY, 0, (LPARAM)r))
@@ -225,7 +228,19 @@ IconWorker::IconWorker(HWND hwnd, const std::filesystem::path &base)
 }
 void IconWorker::request(const Item &item) {
   std::lock_guard lock(state->mutex);
-  state->tasks.push(item);
+  state->tasks.push_back(item);
+  state->cv.notify_one();
+}
+// Replace queued icon work with the viewport and adjacent rows. Background work is retained.
+void IconWorker::prioritize(const std::vector<Item> &items) {
+  std::lock_guard lock(state->mutex);
+  std::erase_if(state->tasks, [](const Item &item) { return item.kind != "background"; });
+  for (const auto &item : items) {
+    const auto &active = state->active;
+    if (!active || active->id != item.id || active->kind != item.kind ||
+        active->target != item.target || active->icon != item.icon)
+      state->tasks.push_back(item);
+  }
   state->cv.notify_one();
 }
 IconWorker::~IconWorker() {
@@ -242,6 +257,16 @@ Saver::Saver(HWND w, std::filesystem::path p) : hwnd(w), path(std::move(p)) {
         cv.wait(lock, [&] { return stopping || pending; });
         if (!pending && stopping)
           break;
+        if (!stopping) {
+          auto current = revision;
+          while (cv.wait_for(lock, std::chrono::milliseconds(200),
+                             [&] { return stopping || revision != current; }) && !stopping)
+            current = revision;
+        }
+        if (hasSaved && text == lastSaved) {
+          pending = false;
+          continue;
+        }
         data = std::move(text);
         pending = false;
       }
@@ -250,6 +275,10 @@ Saver::Saver(HWND w, std::filesystem::path p) : hwnd(w), path(std::move(p)) {
         auto e = new std::wstring(error);
         if (!PostMessageW(hwnd, WM_SAVE_RESULT, 0, (LPARAM)e))
           delete e;
+      } else {
+        std::lock_guard lock(mutex);
+        lastSaved = std::move(data);
+        hasSaved = true;
       }
     }
   });
@@ -265,7 +294,10 @@ Saver::~Saver() {
 }
 void Saver::submit(std::string data) {
   std::lock_guard lock(mutex);
+  if (pending && text == data)
+    return;
   text = std::move(data);
+  ++revision;
   pending = true;
   cv.notify_one();
 }
